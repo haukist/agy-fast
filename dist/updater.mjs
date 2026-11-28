@@ -313,6 +313,7 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
 
 // src/utils/updater-core.ts
 var DEFAULT_REPO_URL = "https://github.com/INK-Q/agy-fast.git";
+var DEFAULT_AUTO_UPDATE_MODE = "off";
 var DEFAULT_CHECK_INTERVAL_HOURS = 4;
 var LOCK_STALE_MS = 10 * 60 * 1e3;
 var UPDATER_RUNTIME_FILES = [
@@ -534,7 +535,7 @@ async function resolveUpdaterSettings(env = process.env) {
   const cfg = await readUpdaterConfig(env);
   const envMode = parseAutoUpdateMode(env.AGY_FAST_AUTO_UPDATE);
   const cfgMode = parseAutoUpdateMode(cfg.autoUpdate);
-  const mode = envMode ?? cfgMode ?? "auto";
+  const mode = envMode ?? cfgMode ?? DEFAULT_AUTO_UPDATE_MODE;
   const envHours = Number.parseFloat(env.AGY_FAST_UPDATE_INTERVAL_HOURS ?? "");
   const rawHours = Number.isFinite(envHours) && envHours >= 0.01 ? envHours : typeof cfg.checkIntervalHours === "number" && cfg.checkIntervalHours >= 0.01 ? cfg.checkIntervalHours : DEFAULT_CHECK_INTERVAL_HOURS;
   const checkIntervalHours = Math.max(0.01, Math.min(24 * 30, rawHours));
@@ -632,17 +633,52 @@ function sanitizeGithubHtmlUrl(raw, fallback) {
   }
   return fallback;
 }
-function validateRepoUrl(rawUrl) {
+function isCustomRepoAllowed(env = process.env) {
+  return env.AGY_FAST_ALLOW_CUSTOM_REPO?.trim() === "1";
+}
+var HARDENED_UPDATER_GIT_ARGS = [
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  "protocol.ext.allow=never"
+];
+function validateRepoUrl(rawUrl, options = {}) {
   const trimmed = rawUrl.trim();
   if (!trimmed || trimmed.startsWith("-") || /[\0\r\n]/.test(trimmed)) {
     throw new Error(`Invalid update repository URL: ${rawUrl}`);
   }
+  if (!options.allowCustomRepo) {
+    if (trimmed.includes("\\")) {
+      throw new Error(
+        `Invalid update repository URL (only https://github.com/<owner>/<repo> is allowed unless AGY_FAST_ALLOW_CUSTOM_REPO=1): ${rawUrl}`
+      );
+    }
+    let parsed;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      throw new Error(
+        `Invalid update repository URL (only https://github.com/<owner>/<repo> is allowed unless AGY_FAST_ALLOW_CUSTOM_REPO=1): ${rawUrl}`
+      );
+    }
+    const slug = extractGithubSlug(trimmed);
+    if (parsed.protocol !== "https:" || parsed.hostname.toLowerCase() !== "github.com" || parsed.username || parsed.password || parsed.port || parsed.search || parsed.hash || !slug) {
+      throw new Error(
+        `Invalid update repository URL (only https://github.com/<owner>/<repo> is allowed unless AGY_FAST_ALLOW_CUSTOM_REPO=1): ${rawUrl}`
+      );
+    }
+    return `https://github.com/${slug}${/\.git\/?$/i.test(trimmed) ? ".git" : ""}`;
+  }
   return trimmed;
 }
 async function fetchLatestRemoteVersion(opts) {
-  const safeRepoUrl = validateRepoUrl(opts.repoUrl);
+  const allowCustomRepo = isCustomRepoAllowed(opts.env);
+  const safeRepoUrl = validateRepoUrl(opts.repoUrl, { allowCustomRepo });
   const timeoutMs = opts.timeoutMs ?? 8e3;
-  const gitEnv = withNonInteractiveGitEnv(opts.env);
+  const gitEnv = {
+    ...withNonInteractiveGitEnv(opts.env),
+    GIT_CEILING_DIRECTORIES: os.tmpdir()
+  };
   const doFetch = opts.fetchFn ?? (typeof fetch === "function" ? fetch : void 0);
   const slug = extractGithubSlug(safeRepoUrl);
   const ghHeaders = {
@@ -650,170 +686,176 @@ async function fetchLatestRemoteVersion(opts) {
     "User-Agent": "agy-fast-updater"
   };
   let gitUnavailableOrFailed = false;
-  if (opts.channel === "release") {
-    let confirmedUntagged = false;
-    const tagsRes = await execBinaryAsync(
-      "git",
-      ["ls-remote", "--tags", "--refs", "--", safeRepoUrl],
-      { cwd: os.tmpdir(), timeoutMs, env: gitEnv }
-    );
-    if (!tagsRes.error && !tagsRes.timedOut && tagsRes.exitCode === 0) {
-      const latest = pickLatestSemverTag(tagsRes.stdout);
-      if (latest) {
-        return {
-          ref: latest.tag,
-          version: latest.version,
-          commitSha: latest.commitSha,
-          releaseUrl: buildGithubReleaseUrl(safeRepoUrl, latest.tag, latest.commitSha),
-          source: "git-tags"
-        };
-      }
-      confirmedUntagged = true;
-    } else {
-      gitUnavailableOrFailed = true;
-      if (!slug || !doFetch) {
-        throw new Error(
-          tagsRes.stderr.trim() || tagsRes.error || (tagsRes.timedOut ? `Timed out checking releases from: ${safeRepoUrl}` : `Unable to reach update source: ${safeRepoUrl}`)
-        );
-      }
-      const relRes = await doFetch(
-        `https://api.github.com/repos/${slug}/releases/latest`,
-        {
-          headers: ghHeaders,
-          signal: AbortSignal.timeout(timeoutMs)
-        }
+  const isolatedGitCwd = await fs.mkdtemp(path2.join(os.tmpdir(), "agy-fast-ls-remote-"));
+  try {
+    if (opts.channel === "release") {
+      let confirmedUntagged = false;
+      const tagsRes = await execBinaryAsync(
+        "git",
+        [...HARDENED_UPDATER_GIT_ARGS, "ls-remote", "--tags", "--refs", "--", safeRepoUrl],
+        { cwd: isolatedGitCwd, timeoutMs, env: gitEnv }
       );
-      let checkTagsApi = false;
-      if (relRes.ok) {
-        const json = await relRes.json();
-        if (typeof json.tag_name === "string") {
-          const parsed = parseSemver(json.tag_name);
-          if (parsed) {
-            const tag = json.tag_name.trim();
-            return {
-              ref: tag,
-              version: `${parsed[0]}.${parsed[1]}.${parsed[2]}`,
-              releaseUrl: sanitizeGithubHtmlUrl(
-                json.html_url,
-                buildGithubReleaseUrl(safeRepoUrl, tag)
-              ),
-              publishedAt: typeof json.published_at === "string" ? json.published_at : void 0,
-              source: "github-api"
-            };
-          }
+      if (!tagsRes.error && !tagsRes.timedOut && tagsRes.exitCode === 0) {
+        const latest = pickLatestSemverTag(tagsRes.stdout);
+        if (latest) {
+          return {
+            ref: latest.tag,
+            version: latest.version,
+            commitSha: latest.commitSha,
+            releaseUrl: buildGithubReleaseUrl(safeRepoUrl, latest.tag, latest.commitSha),
+            source: "git-tags"
+          };
         }
-        checkTagsApi = true;
-      } else if (relRes.status === 404) {
-        checkTagsApi = true;
+        confirmedUntagged = true;
       } else {
-        throw new Error(
-          `GitHub releases API returned HTTP ${relRes.status} for ${slug}`
-        );
-      }
-      if (checkTagsApi) {
-        const tagsApiRes = await doFetch(
-          `https://api.github.com/repos/${slug}/tags?per_page=30`,
+        gitUnavailableOrFailed = true;
+        if (!slug || !doFetch) {
+          throw new Error(
+            tagsRes.stderr.trim() || tagsRes.error || (tagsRes.timedOut ? `Timed out checking releases from: ${safeRepoUrl}` : `Unable to reach update source: ${safeRepoUrl}`)
+          );
+        }
+        const relRes = await doFetch(
+          `https://api.github.com/repos/${slug}/releases/latest`,
           {
             headers: ghHeaders,
             signal: AbortSignal.timeout(timeoutMs)
           }
         );
-        if (!tagsApiRes.ok) {
+        let checkTagsApi = false;
+        if (relRes.ok) {
+          const json = await relRes.json();
+          if (typeof json.tag_name === "string") {
+            const parsed = parseSemver(json.tag_name);
+            if (parsed) {
+              const tag = json.tag_name.trim();
+              return {
+                ref: tag,
+                version: `${parsed[0]}.${parsed[1]}.${parsed[2]}`,
+                releaseUrl: sanitizeGithubHtmlUrl(
+                  json.html_url,
+                  buildGithubReleaseUrl(safeRepoUrl, tag)
+                ),
+                publishedAt: typeof json.published_at === "string" ? json.published_at : void 0,
+                source: "github-api"
+              };
+            }
+          }
+          checkTagsApi = true;
+        } else if (relRes.status === 404) {
+          checkTagsApi = true;
+        } else {
           throw new Error(
-            `GitHub tags API returned HTTP ${tagsApiRes.status} for ${slug}`
+            `GitHub releases API returned HTTP ${relRes.status} for ${slug}`
           );
         }
-        const rawTags = await tagsApiRes.json();
-        if (!Array.isArray(rawTags)) {
-          throw new Error(`Invalid GitHub tags API response for ${slug}`);
-        }
-        let best = null;
-        for (const item of rawTags) {
-          if (!item || typeof item !== "object") continue;
-          const rec = item;
-          if (typeof rec.name !== "string") continue;
-          const parsed = parseSemver(rec.name);
-          if (!parsed) continue;
-          const version = `${parsed[0]}.${parsed[1]}.${parsed[2]}`;
-          if (!best || compareSemver(version, best.version) > 0) {
-            best = {
-              tag: rec.name.trim(),
-              version,
-              commitSha: typeof rec.commit?.sha === "string" ? rec.commit.sha : void 0
+        if (checkTagsApi) {
+          const tagsApiRes = await doFetch(
+            `https://api.github.com/repos/${slug}/tags?per_page=30`,
+            {
+              headers: ghHeaders,
+              signal: AbortSignal.timeout(timeoutMs)
+            }
+          );
+          if (!tagsApiRes.ok) {
+            throw new Error(
+              `GitHub tags API returned HTTP ${tagsApiRes.status} for ${slug}`
+            );
+          }
+          const rawTags = await tagsApiRes.json();
+          if (!Array.isArray(rawTags)) {
+            throw new Error(`Invalid GitHub tags API response for ${slug}`);
+          }
+          let best = null;
+          for (const item of rawTags) {
+            if (!item || typeof item !== "object") continue;
+            const rec = item;
+            if (typeof rec.name !== "string") continue;
+            const parsed = parseSemver(rec.name);
+            if (!parsed) continue;
+            const version = `${parsed[0]}.${parsed[1]}.${parsed[2]}`;
+            if (!best || compareSemver(version, best.version) > 0) {
+              best = {
+                tag: rec.name.trim(),
+                version,
+                commitSha: typeof rec.commit?.sha === "string" ? rec.commit.sha : void 0
+              };
+            }
+          }
+          if (best) {
+            return {
+              ref: best.tag,
+              version: best.version,
+              commitSha: best.commitSha,
+              releaseUrl: buildGithubReleaseUrl(safeRepoUrl, best.tag, best.commitSha),
+              source: "github-api"
             };
           }
+          confirmedUntagged = true;
         }
-        if (best) {
-          return {
-            ref: best.tag,
-            version: best.version,
-            commitSha: best.commitSha,
-            releaseUrl: buildGithubReleaseUrl(safeRepoUrl, best.tag, best.commitSha),
-            source: "github-api"
-          };
-        }
-        confirmedUntagged = true;
+      }
+      if (!confirmedUntagged) {
+        throw new Error(`Unable to determine release version from: ${safeRepoUrl}`);
       }
     }
-    if (!confirmedUntagged) {
-      throw new Error(`Unable to determine release version from: ${safeRepoUrl}`);
+    let headErr = "";
+    if (!gitUnavailableOrFailed) {
+      const headRes = await execBinaryAsync(
+        "git",
+        [...HARDENED_UPDATER_GIT_ARGS, "ls-remote", "--", safeRepoUrl, "refs/heads/main", "HEAD"],
+        { cwd: isolatedGitCwd, timeoutMs, env: gitEnv }
+      );
+      if (!headRes.error && !headRes.timedOut && headRes.exitCode === 0) {
+        const entries = headRes.stdout.trim().split(/\r?\n/).map((line) => line.trim().split(/\s+/)).filter((parts) => parts.length >= 2 && Boolean(parts[0]));
+        const mainEntry = entries.find((parts) => parts[1] === "refs/heads/main");
+        const chosen = mainEntry ?? entries[0];
+        if (chosen?.[0]) {
+          const ref = mainEntry ? "main" : "HEAD";
+          return {
+            ref,
+            version: null,
+            commitSha: chosen[0],
+            releaseUrl: buildGithubReleaseUrl(safeRepoUrl, ref, chosen[0]),
+            source: "git-main"
+          };
+        }
+      }
+      headErr = headRes.stderr.trim() || headRes.error || (headRes.timedOut ? `Timed out checking main branch from: ${safeRepoUrl}` : "");
     }
-  }
-  let headErr = "";
-  if (!gitUnavailableOrFailed) {
-    const headRes = await execBinaryAsync(
-      "git",
-      ["ls-remote", "--", safeRepoUrl, "refs/heads/main", "HEAD"],
-      { cwd: os.tmpdir(), timeoutMs, env: gitEnv }
-    );
-    if (!headRes.error && !headRes.timedOut && headRes.exitCode === 0) {
-      const entries = headRes.stdout.trim().split(/\r?\n/).map((line) => line.trim().split(/\s+/)).filter((parts) => parts.length >= 2 && Boolean(parts[0]));
-      const mainEntry = entries.find((parts) => parts[1] === "refs/heads/main");
-      const chosen = mainEntry ?? entries[0];
-      if (chosen?.[0]) {
-        const ref = mainEntry ? "main" : "HEAD";
+    if (slug && doFetch) {
+      const commitRes = await doFetch(
+        `https://api.github.com/repos/${slug}/commits/main`,
+        {
+          headers: ghHeaders,
+          signal: AbortSignal.timeout(timeoutMs)
+        }
+      );
+      if (!commitRes.ok) {
+        throw new Error(
+          `GitHub commits API returned HTTP ${commitRes.status} for ${slug}`
+        );
+      }
+      const json = await commitRes.json();
+      if (typeof json.sha === "string" && json.sha.trim()) {
+        const sha = json.sha.trim();
+        const publishedAt = typeof json.commit?.committer?.date === "string" ? json.commit.committer.date : typeof json.commit?.author?.date === "string" ? json.commit.author.date : void 0;
         return {
-          ref,
+          ref: "main",
           version: null,
-          commitSha: chosen[0],
-          releaseUrl: buildGithubReleaseUrl(safeRepoUrl, ref, chosen[0]),
-          source: "git-main"
+          commitSha: sha,
+          releaseUrl: sanitizeGithubHtmlUrl(
+            json.html_url,
+            buildGithubReleaseUrl(safeRepoUrl, "main", sha)
+          ),
+          publishedAt,
+          source: "github-api"
         };
       }
     }
-    headErr = headRes.stderr.trim() || headRes.error || (headRes.timedOut ? `Timed out checking main branch from: ${safeRepoUrl}` : "");
+    throw new Error(headErr || `Unable to reach update source: ${safeRepoUrl}`);
+  } finally {
+    await fs.rm(isolatedGitCwd, { recursive: true, force: true }).catch(() => {
+    });
   }
-  if (slug && doFetch) {
-    const commitRes = await doFetch(
-      `https://api.github.com/repos/${slug}/commits/main`,
-      {
-        headers: ghHeaders,
-        signal: AbortSignal.timeout(timeoutMs)
-      }
-    );
-    if (!commitRes.ok) {
-      throw new Error(
-        `GitHub commits API returned HTTP ${commitRes.status} for ${slug}`
-      );
-    }
-    const json = await commitRes.json();
-    if (typeof json.sha === "string" && json.sha.trim()) {
-      const sha = json.sha.trim();
-      const publishedAt = typeof json.commit?.committer?.date === "string" ? json.commit.committer.date : typeof json.commit?.author?.date === "string" ? json.commit.author.date : void 0;
-      return {
-        ref: "main",
-        version: null,
-        commitSha: sha,
-        releaseUrl: sanitizeGithubHtmlUrl(
-          json.html_url,
-          buildGithubReleaseUrl(safeRepoUrl, "main", sha)
-        ),
-        publishedAt,
-        source: "github-api"
-      };
-    }
-  }
-  throw new Error(headErr || `Unable to reach update source: ${safeRepoUrl}`);
 }
 async function verifyStagedPlugin(stagingDir) {
   for (const rel of UPDATER_RUNTIME_FILES) {
@@ -1103,8 +1145,9 @@ async function runPluginUpdate(opts) {
     );
     await fs.mkdir(paths.cacheDir, { recursive: true });
     const gitEnv = withNonInteractiveGitEnv(env);
-    const safeRepoUrl = validateRepoUrl(repoUrl);
-    const cloneArgs = remote.ref === "HEAD" ? ["clone", "--depth", "1", "--", safeRepoUrl, stagingDir] : ["clone", "--depth", "1", "--branch", remote.ref, "--", safeRepoUrl, stagingDir];
+    const allowCustomRepo = isCustomRepoAllowed(env);
+    const safeRepoUrl = validateRepoUrl(repoUrl, { allowCustomRepo });
+    const cloneArgs = remote.ref === "HEAD" ? [...HARDENED_UPDATER_GIT_ARGS, "clone", "--depth", "1", "--", safeRepoUrl, stagingDir] : [...HARDENED_UPDATER_GIT_ARGS, "clone", "--depth", "1", "--branch", remote.ref, "--", safeRepoUrl, stagingDir];
     const cloneRes = await execBinaryAsync("git", cloneArgs, {
       cwd: paths.cacheDir,
       timeoutMs: Math.max(timeoutMs, 3e4),
@@ -1151,7 +1194,7 @@ async function runPluginUpdate(opts) {
     if (installKind === "git-clone") {
       const fetchRes = await execBinaryAsync(
         "git",
-        ["fetch", "--depth", "1", stagingDir, "HEAD"],
+        [...HARDENED_UPDATER_GIT_ARGS, "fetch", "--depth", "1", stagingDir, "HEAD"],
         { cwd: pluginDir, timeoutMs: Math.max(timeoutMs, 2e4), env: gitEnv }
       );
       if (fetchRes.error || fetchRes.timedOut || fetchRes.exitCode !== 0) {
@@ -1161,7 +1204,7 @@ async function runPluginUpdate(opts) {
       }
       const checkoutRes = await execBinaryAsync(
         "git",
-        ["checkout", "-q", "FETCH_HEAD"],
+        [...HARDENED_UPDATER_GIT_ARGS, "checkout", "-q", "FETCH_HEAD"],
         { cwd: pluginDir, timeoutMs: 1e4, env: gitEnv }
       );
       if (checkoutRes.error || checkoutRes.timedOut || checkoutRes.exitCode !== 0) {
