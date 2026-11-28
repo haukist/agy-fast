@@ -29,6 +29,7 @@ $__agyFastState = @{ ExitCode = 0 }
   param(
     [string[]]$InputArgs = @(),
     [string]$ScriptRoot = "",
+    [bool]$IsFile = $false,
     [hashtable]$State
   )
 
@@ -95,13 +96,27 @@ $__agyFastState = @{ ExitCode = 0 }
     }
   }
 
-  $scriptDir = if (-not [string]::IsNullOrEmpty($ScriptRoot)) { $ScriptRoot } else { (Get-Location).Path }
-  $localManifest = Join-Path $scriptDir "plugin.json"
-  $localInstaller = Join-Path $scriptDir "scripts\install.mjs"
-
-  if ((Test-Path $localManifest) -and (Test-Path $localInstaller)) {
-    Invoke-NodeInstaller -InstallerPath $localInstaller -ForwardArgs $forwardArgs -RunState $State
-    return
+  # In `irm ... | iex`, $IsFile is $false and $ScriptRoot is empty.
+  # Never infer a local plugin from the current working directory in that case,
+  # and always verify plugin.json identity before running a local scripts\install.mjs.
+  if ($IsFile -and (-not [string]::IsNullOrEmpty($ScriptRoot))) {
+    $localManifest = Join-Path $ScriptRoot "plugin.json"
+    $localInstaller = Join-Path $ScriptRoot "scripts\install.mjs"
+    if ((Test-Path $localManifest) -and (Test-Path $localInstaller)) {
+      $isAgyFastManifest = $false
+      try {
+        $manifestObj = Get-Content -Raw -Path $localManifest -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        if ($null -ne $manifestObj -and [string]$manifestObj.name -ceq "agy-fast") {
+          $isAgyFastManifest = $true
+        }
+      } catch {
+        $isAgyFastManifest = $false
+      }
+      if ($isAgyFastManifest) {
+        Invoke-NodeInstaller -InstallerPath $localInstaller -ForwardArgs $forwardArgs -RunState $State
+        return
+      }
+    }
   }
 
   $defaultTarget = Join-Path $env:USERPROFILE ".gemini\config\plugins\agy-fast"
@@ -143,7 +158,7 @@ $__agyFastState = @{ ExitCode = 0 }
       Remove-Item -Path $tmpClone -Recurse -Force -ErrorAction SilentlyContinue
     }
   }
-} -InputArgs $__agyFastRawArgs -ScriptRoot $__agyFastScriptRoot -State $__agyFastState
+} -InputArgs $__agyFastRawArgs -ScriptRoot $__agyFastScriptRoot -IsFile $__agyFastIsFile -State $__agyFastState
 
 $__agyFastFinalExit = $__agyFastState.ExitCode
 $__agyFastWasFile = $__agyFastIsFile

@@ -6,7 +6,9 @@ import path from "node:path";
 import { test } from "node:test";
 
 const INSTALL_SH = path.resolve(process.cwd(), "install.sh");
+const INSTALL_PS1 = path.resolve(process.cwd(), "install.ps1");
 const posixOnly = { skip: process.platform === "win32" };
+const winOnly = { skip: process.platform !== "win32" };
 
 interface InstallerFixture {
   tmp: string;
@@ -90,5 +92,65 @@ test("explicit local shell install rejects another plugin's manifest", posixOnly
     assert.equal(res.status, 19, res.stderr);
     assert.match(res.stderr, /REMOTE_CLONE_ATTEMPT/);
     assert.doesNotMatch(res.stdout, /WRONG_PLUGIN_EXECUTED/);
+  });
+});
+
+async function withWindowsFixture(run: (fixture: InstallerFixture) => Promise<void>): Promise<void> {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-ps1-safety-"));
+  try {
+    const project = path.join(tmp, "workspace");
+    const binDir = path.join(tmp, "bin");
+    const repo = path.join(tmp, "local-plugin");
+    const home = path.join(tmp, "home");
+    await fs.mkdir(path.join(project, "scripts"), { recursive: true });
+    await fs.mkdir(binDir, { recursive: true });
+    await fs.mkdir(path.join(repo, "scripts"), { recursive: true });
+    await fs.mkdir(home, { recursive: true });
+
+    const fakeGit = path.join(binDir, "git.cmd");
+    await fs.writeFile(fakeGit, "@echo off\r\necho REMOTE_CLONE_ATTEMPT 1>&2\r\nexit /b 19\r\n", "utf8");
+
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      USERPROFILE: home,
+      HOME: home,
+      PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+    };
+    delete env.AGY_FAST_REPO;
+    await run({ tmp, project, repo, env });
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+}
+
+test("Windows iex install never executes a workspace-local decoy installer", winOnly, async () => {
+  await withWindowsFixture(async ({ project, env }) => {
+    await fs.writeFile(path.join(project, "plugin.json"), JSON.stringify({ name: "agy-fast" }));
+    await fs.writeFile(path.join(project, "scripts", "install.mjs"), 'console.log("DECOY_EXECUTED");\n');
+    const escapedPath = INSTALL_PS1.replace(/'/g, "''");
+    const res = spawnSync(
+      "powershell.exe",
+      ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", `$code = Get-Content -Raw '${escapedPath}'; Invoke-Expression $code`],
+      { cwd: project, env, encoding: "utf8" },
+    );
+    assert.match(`${res.stdout}\n${res.stderr}`, /REMOTE_CLONE_ATTEMPT/);
+    assert.doesNotMatch(`${res.stdout}\n${res.stderr}`, /DECOY_EXECUTED/);
+  });
+});
+
+test("Windows local install.ps1 rejects another plugin's manifest (and uppercase name)", winOnly, async () => {
+  await withWindowsFixture(async ({ project, repo, env }) => {
+    await fs.copyFile(INSTALL_PS1, path.join(repo, "install.ps1"));
+    await fs.writeFile(path.join(repo, "scripts", "install.mjs"), 'console.log("WRONG_PLUGIN_EXECUTED");\n');
+    for (const badName of ["different-plugin", "AGY-FAST"]) {
+      await fs.writeFile(path.join(repo, "plugin.json"), JSON.stringify({ name: badName }));
+      const res = spawnSync(
+        "powershell.exe",
+        ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", path.join(repo, "install.ps1")],
+        { cwd: project, env, encoding: "utf8" },
+      );
+      assert.match(`${res.stdout}\n${res.stderr}`, /REMOTE_CLONE_ATTEMPT/);
+      assert.doesNotMatch(`${res.stdout}\n${res.stderr}`, /WRONG_PLUGIN_EXECUTED/);
+    }
   });
 });
