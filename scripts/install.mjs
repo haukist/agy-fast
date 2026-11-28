@@ -345,7 +345,7 @@ Options:
   --prompt, --interactive, -i   (update) Check GitHub and ask before updating ([y]es/[n]o/[s]kip)
   --skip-version <ver|none>     (update) Skip notifications/auto-updates for a version ('none' clears)
   --force                       (update) Re-apply even if already on the same version
-  --auto-update auto|notify|off Configure background auto-update mode
+  --auto-update auto|notify|off Configure background auto-update mode (default off)
   --interval <hours>            Configure background check interval in hours (default 4)
   --channel release|main        Configure update channel (default release)
   --repo <url>                  Override git repository URL for updates
@@ -1181,7 +1181,7 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
   const effectiveAutoMode =
     process.env.AGY_FAST_AUTO_UPDATE?.trim().toLowerCase() ||
     updaterCfg.autoUpdate ||
-    "auto";
+    "off";
   const effectiveInterval =
     process.env.AGY_FAST_UPDATE_INTERVAL_HOURS?.trim() ||
     updaterCfg.checkIntervalHours ||
@@ -1550,7 +1550,7 @@ async function runConfig(opts) {
 
   if (!opts.quiet) {
     console.log(`agy-fast updater config (${cfgPath}):`);
-    console.log(`  - autoUpdate        : ${cfg.autoUpdate || "auto"}`);
+    console.log(`  - autoUpdate        : ${cfg.autoUpdate || "off"}`);
     console.log(`  - checkIntervalHours: ${cfg.checkIntervalHours || 4}`);
     console.log(`  - channel           : ${cfg.channel || "release"}`);
     console.log(`  - repoUrl           : ${cfg.repoUrl || "https://github.com/INK-Q/agy-fast.git"}`);

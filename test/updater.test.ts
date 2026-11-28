@@ -95,8 +95,12 @@ describe("auto-updater", () => {
   let originRepoDir: string;
   let originRepoUrl: string;
   let workRepoDir: string;
+  let prevAllowCustomRepo: string | undefined;
 
   before(async () => {
+    prevAllowCustomRepo = process.env.AGY_FAST_ALLOW_CUSTOM_REPO;
+    // Allow local bare file:// git test fixtures inside this suite
+    process.env.AGY_FAST_ALLOW_CUSTOM_REPO = "1";
     rootTmp = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-updater-"));
     originRepoDir = path.join(rootTmp, "origin.git");
     workRepoDir = path.join(rootTmp, "work");
@@ -126,6 +130,11 @@ describe("auto-updater", () => {
   });
 
   after(async () => {
+    if (prevAllowCustomRepo === undefined) {
+      delete process.env.AGY_FAST_ALLOW_CUSTOM_REPO;
+    } else {
+      process.env.AGY_FAST_ALLOW_CUSTOM_REPO = prevAllowCustomRepo;
+    }
     await fs.rm(rootTmp, { recursive: true, force: true });
   });
 

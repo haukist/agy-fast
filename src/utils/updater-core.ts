@@ -6,6 +6,7 @@ import { execBinaryAsync, withNonInteractiveGitEnv } from "./exec-utils.js";
 
 export const DEFAULT_REPO_URL = "https://github.com/INK-Q/agy-fast.git";
 export const DEFAULT_GITHUB_SLUG = "INK-Q/agy-fast";
+export const DEFAULT_AUTO_UPDATE_MODE: AutoUpdateMode = "off";
 export const DEFAULT_CHECK_INTERVAL_HOURS = 4;
 export const LOCK_STALE_MS = 10 * 60 * 1000;
 
@@ -376,7 +377,7 @@ export async function resolveUpdaterSettings(
   const cfg = await readUpdaterConfig(env);
   const envMode = parseAutoUpdateMode(env.AGY_FAST_AUTO_UPDATE);
   const cfgMode = parseAutoUpdateMode(cfg.autoUpdate);
-  const mode: AutoUpdateMode = envMode ?? cfgMode ?? "auto";
+  const mode: AutoUpdateMode = envMode ?? cfgMode ?? DEFAULT_AUTO_UPDATE_MODE;
 
   const envHours = Number.parseFloat(env.AGY_FAST_UPDATE_INTERVAL_HOURS ?? "");
   const rawHours =
@@ -597,10 +598,61 @@ function sanitizeGithubHtmlUrl(raw: unknown, fallback?: string): string | undefi
   return fallback;
 }
 
-export function validateRepoUrl(rawUrl: string): string {
+export interface ValidateRepoUrlOptions {
+  /** Allow non-GitHub or non-HTTPS URLs (e.g. local file:// test fixtures or private mirrors). */
+  allowCustomRepo?: boolean;
+}
+
+export function isCustomRepoAllowed(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.AGY_FAST_ALLOW_CUSTOM_REPO?.trim() === "1";
+}
+
+const HARDENED_UPDATER_GIT_ARGS = [
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  "protocol.ext.allow=never",
+] as const;
+
+export function validateRepoUrl(
+  rawUrl: string,
+  options: ValidateRepoUrlOptions = {},
+): string {
   const trimmed = rawUrl.trim();
   if (!trimmed || trimmed.startsWith("-") || /[\0\r\n]/.test(trimmed)) {
     throw new Error(`Invalid update repository URL: ${rawUrl}`);
+  }
+  if (!options.allowCustomRepo) {
+    if (trimmed.includes("\\")) {
+      throw new Error(
+        `Invalid update repository URL (only https://github.com/<owner>/<repo> is allowed unless AGY_FAST_ALLOW_CUSTOM_REPO=1): ${rawUrl}`,
+      );
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      throw new Error(
+        `Invalid update repository URL (only https://github.com/<owner>/<repo> is allowed unless AGY_FAST_ALLOW_CUSTOM_REPO=1): ${rawUrl}`,
+      );
+    }
+    const slug = extractGithubSlug(trimmed);
+    if (
+      parsed.protocol !== "https:" ||
+      parsed.hostname.toLowerCase() !== "github.com" ||
+      parsed.username ||
+      parsed.password ||
+      parsed.port ||
+      parsed.search ||
+      parsed.hash ||
+      !slug
+    ) {
+      throw new Error(
+        `Invalid update repository URL (only https://github.com/<owner>/<repo> is allowed unless AGY_FAST_ALLOW_CUSTOM_REPO=1): ${rawUrl}`,
+      );
+    }
+    // Reconstruct canonical HTTPS GitHub URL to prevent parser differentials between WHATWG URL and git/curl
+    return `https://github.com/${slug}${/\.git\/?$/i.test(trimmed) ? ".git" : ""}`;
   }
   return trimmed;
 }
@@ -612,9 +664,13 @@ export async function fetchLatestRemoteVersion(opts: {
   env?: NodeJS.ProcessEnv;
   fetchFn?: typeof fetch;
 }): Promise<RemoteVersionInfo> {
-  const safeRepoUrl = validateRepoUrl(opts.repoUrl);
+  const allowCustomRepo = isCustomRepoAllowed(opts.env);
+  const safeRepoUrl = validateRepoUrl(opts.repoUrl, { allowCustomRepo });
   const timeoutMs = opts.timeoutMs ?? 8_000;
-  const gitEnv = withNonInteractiveGitEnv(opts.env);
+  const gitEnv: NodeJS.ProcessEnv = {
+    ...withNonInteractiveGitEnv(opts.env),
+    GIT_CEILING_DIRECTORIES: os.tmpdir(),
+  };
   const doFetch = opts.fetchFn ?? (typeof fetch === "function" ? fetch : undefined);
   const slug = extractGithubSlug(safeRepoUrl);
   const ghHeaders = {
@@ -622,13 +678,16 @@ export async function fetchLatestRemoteVersion(opts: {
     "User-Agent": "agy-fast-updater",
   };
   let gitUnavailableOrFailed = false;
+  // Isolate git ls-remote inside a fresh empty directory so a rogue .git/config in shared /tmp cannot be loaded.
+  const isolatedGitCwd = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-ls-remote-"));
 
+  try {
   if (opts.channel === "release") {
     let confirmedUntagged = false;
     const tagsRes = await execBinaryAsync(
       "git",
-      ["ls-remote", "--tags", "--refs", "--", safeRepoUrl],
-      { cwd: os.tmpdir(), timeoutMs, env: gitEnv },
+      [...HARDENED_UPDATER_GIT_ARGS, "ls-remote", "--tags", "--refs", "--", safeRepoUrl],
+      { cwd: isolatedGitCwd, timeoutMs, env: gitEnv },
     );
     if (!tagsRes.error && !tagsRes.timedOut && tagsRes.exitCode === 0) {
       const latest = pickLatestSemverTag(tagsRes.stdout);
@@ -755,8 +814,8 @@ export async function fetchLatestRemoteVersion(opts: {
   if (!gitUnavailableOrFailed) {
     const headRes = await execBinaryAsync(
       "git",
-      ["ls-remote", "--", safeRepoUrl, "refs/heads/main", "HEAD"],
-      { cwd: os.tmpdir(), timeoutMs, env: gitEnv },
+      [...HARDENED_UPDATER_GIT_ARGS, "ls-remote", "--", safeRepoUrl, "refs/heads/main", "HEAD"],
+      { cwd: isolatedGitCwd, timeoutMs, env: gitEnv },
     );
     if (!headRes.error && !headRes.timedOut && headRes.exitCode === 0) {
       const entries = headRes.stdout
@@ -826,6 +885,9 @@ export async function fetchLatestRemoteVersion(opts: {
   }
 
   throw new Error(headErr || `Unable to reach update source: ${safeRepoUrl}`);
+  } finally {
+    await fs.rm(isolatedGitCwd, { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 export async function verifyStagedPlugin(stagingDir: string): Promise<{
@@ -1202,11 +1264,12 @@ export async function runPluginUpdate(
     await fs.mkdir(paths.cacheDir, { recursive: true });
     const gitEnv = withNonInteractiveGitEnv(env);
 
-    const safeRepoUrl = validateRepoUrl(repoUrl);
+    const allowCustomRepo = isCustomRepoAllowed(env);
+    const safeRepoUrl = validateRepoUrl(repoUrl, { allowCustomRepo });
     const cloneArgs =
       remote.ref === "HEAD"
-        ? ["clone", "--depth", "1", "--", safeRepoUrl, stagingDir]
-        : ["clone", "--depth", "1", "--branch", remote.ref, "--", safeRepoUrl, stagingDir];
+        ? [...HARDENED_UPDATER_GIT_ARGS, "clone", "--depth", "1", "--", safeRepoUrl, stagingDir]
+        : [...HARDENED_UPDATER_GIT_ARGS, "clone", "--depth", "1", "--branch", remote.ref, "--", safeRepoUrl, stagingDir];
     const cloneRes = await execBinaryAsync("git", cloneArgs, {
       cwd: paths.cacheDir,
       timeoutMs: Math.max(timeoutMs, 30_000),
@@ -1266,7 +1329,7 @@ export async function runPluginUpdate(
       // --repo/AGY_FAST_REPO overrides and avoid TOCTOU mismatch with a second network fetch.
       const fetchRes = await execBinaryAsync(
         "git",
-        ["fetch", "--depth", "1", stagingDir, "HEAD"],
+        [...HARDENED_UPDATER_GIT_ARGS, "fetch", "--depth", "1", stagingDir, "HEAD"],
         { cwd: pluginDir, timeoutMs: Math.max(timeoutMs, 20_000), env: gitEnv },
       );
       if (fetchRes.error || fetchRes.timedOut || fetchRes.exitCode !== 0) {
@@ -1278,7 +1341,7 @@ export async function runPluginUpdate(
       }
       const checkoutRes = await execBinaryAsync(
         "git",
-        ["checkout", "-q", "FETCH_HEAD"],
+        [...HARDENED_UPDATER_GIT_ARGS, "checkout", "-q", "FETCH_HEAD"],
         { cwd: pluginDir, timeoutMs: 10_000, env: gitEnv },
       );
       if (checkoutRes.error || checkoutRes.timedOut || checkoutRes.exitCode !== 0) {
