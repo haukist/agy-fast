@@ -10,6 +10,15 @@ import {
   type EditsFormatMode,
   type ResolvedHostCompat,
 } from "./utils/host-compat.js";
+import {
+  canonicalizeAllowedRootsSync,
+  canonicalizeBoundaryPathSync,
+  intersectCanonicalRoots,
+  parseAllowedRootsList,
+  parseBooleanFlagEnvStrict,
+  parseWorkspaceBoundaryMode,
+  type WorkspaceBoundaryMode,
+} from "./utils/path-boundary.js";
 import { runApplyEdits, type ApplyEditsInput } from "./tools/apply-edits.js";
 import { runBatchSearch, type BatchSearchInput } from "./tools/batch-search.js";
 import {
@@ -46,6 +55,12 @@ export interface AgyFastServerOptions {
   processCwd?: () => string;
   pluginRoot?: string;
   tools?: readonly AgyFastToolName[] | ReadonlySet<AgyFastToolName>;
+  /** Static allowed workspace root directories (ceiling for all path operations). */
+  allowedRoots?: readonly string[];
+  /** Workspace boundary enforcement mode: 'auto' (default), 'strict', or 'off'. */
+  workspaceBoundary?: WorkspaceBoundaryMode;
+  /** Disable apply_edits inline 'verify' shell command execution. */
+  disableVerify?: boolean;
 }
 
 export function parseToolFilter(
@@ -164,6 +179,9 @@ type ParsedServerCliArgs =
       help: false;
       schemaCompat?: SchemaCompatMode;
       tools?: Set<AgyFastToolName>;
+      allowedRoots?: string[];
+      workspaceBoundary?: WorkspaceBoundaryMode;
+      disableVerify?: boolean;
     }
   | { ok: false; error: string };
 
@@ -173,6 +191,9 @@ export function parseMcpServerCliArgs(
 ): ParsedServerCliArgs {
   let schemaCompat: SchemaCompatMode | undefined;
   let tools: Set<AgyFastToolName> | undefined;
+  const cliAllowedRoots: string[] = [];
+  let workspaceBoundary: WorkspaceBoundaryMode | undefined;
+  let disableVerify: boolean | undefined;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
     if (arg === "-h" || arg === "--help") {
@@ -223,6 +244,57 @@ export function parseMcpServerCliArgs(
       schemaCompat = parsed;
       continue;
     }
+    if (arg === "--allowed-roots" || arg.startsWith("--allowed-roots=")) {
+      const rawValue = arg.startsWith("--allowed-roots=")
+        ? arg.slice("--allowed-roots=".length)
+        : argv[++i];
+      if (rawValue === undefined || !rawValue.trim()) {
+        return {
+          ok: false,
+          error: "Missing directory list for --allowed-roots.",
+        };
+      }
+      try {
+        const parsed = parseAllowedRootsList(rawValue);
+        if (parsed.length === 0) {
+          return {
+            ok: false,
+            error: `Invalid --allowed-roots value ${JSON.stringify(rawValue)}.`,
+          };
+        }
+        cliAllowedRoots.push(...parsed);
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+      continue;
+    }
+    if (arg === "--workspace-boundary" || arg.startsWith("--workspace-boundary=")) {
+      const rawValue = arg.startsWith("--workspace-boundary=")
+        ? arg.slice("--workspace-boundary=".length)
+        : argv[++i];
+      if (rawValue === undefined || !rawValue.trim()) {
+        return {
+          ok: false,
+          error: "Missing value for --workspace-boundary (expected: auto | strict | off).",
+        };
+      }
+      const parsed = parseWorkspaceBoundaryMode(rawValue);
+      if (!parsed) {
+        return {
+          ok: false,
+          error: `Invalid --workspace-boundary value ${JSON.stringify(rawValue)} (expected: auto | strict | off).`,
+        };
+      }
+      workspaceBoundary = parsed;
+      continue;
+    }
+    if (arg === "--disable-verify") {
+      disableVerify = true;
+      continue;
+    }
     return {
       ok: false,
       error: `Unknown argument ${JSON.stringify(arg)}. Run with --help for usage.`,
@@ -241,13 +313,62 @@ export function parseMcpServerCliArgs(
       }
     }
   }
-  return { ok: true, help: false, schemaCompat, tools };
+  let allowedRoots: string[] = cliAllowedRoots;
+  if (allowedRoots.length === 0 && env.AGY_FAST_ALLOWED_ROOTS?.trim()) {
+    try {
+      allowedRoots = parseAllowedRootsList(env.AGY_FAST_ALLOWED_ROOTS);
+    } catch (err) {
+      return {
+        ok: false,
+        error: `Invalid AGY_FAST_ALLOWED_ROOTS: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+  if (workspaceBoundary === undefined) {
+    const envBoundary = env.AGY_FAST_WORKSPACE_BOUNDARY?.trim();
+    if (envBoundary) {
+      const parsed = parseWorkspaceBoundaryMode(envBoundary);
+      if (!parsed) {
+        return {
+          ok: false,
+          error: `Invalid AGY_FAST_WORKSPACE_BOUNDARY value ${JSON.stringify(envBoundary)} (expected: auto | strict | off).`,
+        };
+      }
+      workspaceBoundary = parsed;
+    }
+  }
+  if (disableVerify === undefined && env.AGY_FAST_DISABLE_VERIFY?.trim()) {
+    const parsedVerify = parseBooleanFlagEnvStrict(env.AGY_FAST_DISABLE_VERIFY);
+    if (parsedVerify === null) {
+      return {
+        ok: false,
+        error: `Invalid AGY_FAST_DISABLE_VERIFY value ${JSON.stringify(env.AGY_FAST_DISABLE_VERIFY)} (expected: 1|true|yes|on|0|false|no|off).`,
+      };
+    }
+    disableVerify = parsedVerify;
+  }
+  return {
+    ok: true,
+    help: false,
+    schemaCompat,
+    tools,
+    ...(allowedRoots.length > 0 ? { allowedRoots } : {}),
+    ...(workspaceBoundary !== undefined ? { workspaceBoundary } : {}),
+    ...(disableVerify !== undefined ? { disableVerify } : {}),
+  };
 }
 
 export function parseServerCliArgs(
   argv: readonly string[],
   env: NodeJS.ProcessEnv = process.env,
-): { help: boolean; schemaCompat?: SchemaCompatMode; tools?: Set<AgyFastToolName> } {
+): {
+  help: boolean;
+  schemaCompat?: SchemaCompatMode;
+  tools?: Set<AgyFastToolName>;
+  allowedRoots?: string[];
+  workspaceBoundary?: WorkspaceBoundaryMode;
+  disableVerify?: boolean;
+} {
   const parsed = parseMcpServerCliArgs(argv, env);
   if (!parsed.ok) {
     throw new Error(parsed.error);
@@ -259,6 +380,9 @@ export function parseServerCliArgs(
     help: false,
     schemaCompat: parsed.schemaCompat,
     tools: parsed.tools,
+    allowedRoots: parsed.allowedRoots,
+    workspaceBoundary: parsed.workspaceBoundary,
+    disableVerify: parsed.disableVerify,
   };
 }
 
@@ -280,6 +404,12 @@ export function printMcpServerHelp(): void {
       "      Schema keyword profile for tools/list (env: AGY_FAST_SCHEMA_COMPAT).",
       "      'minimal' strips numeric/array range keywords (minimum/maximum/minItems/maxItems)",
       "      for strict JSON Schema subset hosts while keeping all runtime checks intact.",
+      "  --allowed-roots <paths>",
+      "      Absolute workspace roots separated by ';' (Windows) or ':' (POSIX) (env: AGY_FAST_ALLOWED_ROOTS).",
+      "  --workspace-boundary <auto|strict|off>",
+      "      Enforce workspace boundary checks on tool paths (default: auto; env: AGY_FAST_WORKSPACE_BOUNDARY).",
+      "  --disable-verify",
+      "      Disable inline shell command execution via apply_edits.verify (env: AGY_FAST_DISABLE_VERIFY=1).",
       "  -h, --help",
       "      Show this help message.",
       "",
@@ -396,6 +526,7 @@ function detectPluginInstallCwd(
 
 function buildApplyEditsToolDefinition(
   compat: ResolvedHostCompat,
+  disableVerify = false,
 ): McpToolDefinition {
   const preferStringEdits = compat.editsFormat === "string";
   const editsSchema = preferStringEdits
@@ -433,7 +564,30 @@ function buildApplyEditsToolDefinition(
         },
       };
 
-  const baseDesc = `Atomic multi-file edits. bestEffort writes valid files atomically per file, gives closest lines, skips verify on failure. dryRun=false (true validates only). verify shell in cwd after writes (60s/4000 chars default, agy drops at 180s). 8800 UTF-8 bytes total. Absolute cwd if no roots/list (Desktop 2.0 Hub).`;
+  const verifyClause = disableVerify
+    ? ""
+    : " verify shell in cwd after writes (60s/4000 chars default, agy drops at 180s).";
+  const baseDesc = `Atomic multi-file edits. bestEffort writes valid files atomically per file, gives closest lines${disableVerify ? "" : ", skips verify on failure"}. dryRun=false (true validates only).${verifyClause} 8800 UTF-8 bytes total. Absolute cwd if no roots/list (Desktop 2.0 Hub).`;
+
+  const properties: Record<string, unknown> = {
+    cwd: { type: "string" },
+    edits: editsSchema,
+    dryRun: { type: "boolean" },
+    bestEffort: { type: "boolean" },
+  };
+  if (!disableVerify) {
+    properties.verify = { type: "string" };
+    properties.verifyTimeoutSec = {
+      type: "integer",
+      minimum: 1,
+      maximum: MCP_CALL_BUDGET_SEC,
+    };
+    properties.maxVerifyChars = {
+      type: "integer",
+      minimum: 300,
+      maximum: 7500,
+    };
+  }
 
   return {
     name: "apply_edits",
@@ -442,23 +596,7 @@ function buildApplyEditsToolDefinition(
       : `${baseDesc} Exact target in 1-based window (all if replaceAll). Nonempty hunks XOR full-file create. overwrite allows replacing via create.`,
     inputSchema: {
       type: "object",
-      properties: {
-        cwd: { type: "string" },
-        edits: editsSchema,
-        dryRun: { type: "boolean" },
-        bestEffort: { type: "boolean" },
-        verify: { type: "string" },
-        verifyTimeoutSec: {
-          type: "integer",
-          minimum: 1,
-          maximum: MCP_CALL_BUDGET_SEC,
-        },
-        maxVerifyChars: {
-          type: "integer",
-          minimum: 300,
-          maximum: 7500,
-        },
-      },
+      properties,
       required: ["edits"],
     },
   };
@@ -489,15 +627,113 @@ export function createAgyFastServer(
     configEditsFormat: savedEditsFormat,
   });
 
+  let workspaceBoundary: WorkspaceBoundaryMode;
+  if (options.workspaceBoundary !== undefined) {
+    workspaceBoundary = options.workspaceBoundary;
+  } else if (env.AGY_FAST_WORKSPACE_BOUNDARY?.trim()) {
+    const parsedBoundary = parseWorkspaceBoundaryMode(env.AGY_FAST_WORKSPACE_BOUNDARY);
+    if (!parsedBoundary) {
+      throw new Error(
+        `Invalid AGY_FAST_WORKSPACE_BOUNDARY value ${JSON.stringify(env.AGY_FAST_WORKSPACE_BOUNDARY)} (expected: auto | strict | off).`,
+      );
+    }
+    workspaceBoundary = parsedBoundary;
+  } else {
+    workspaceBoundary = "auto";
+  }
+
+  const staticAllowedRoots = canonicalizeAllowedRootsSync(
+    options.allowedRoots ?? parseAllowedRootsList(env.AGY_FAST_ALLOWED_ROOTS),
+  );
+
+  let disableVerify: boolean;
+  if (options.disableVerify !== undefined) {
+    disableVerify = options.disableVerify;
+  } else if (env.AGY_FAST_DISABLE_VERIFY?.trim()) {
+    const parsedVerify = parseBooleanFlagEnvStrict(env.AGY_FAST_DISABLE_VERIFY);
+    if (parsedVerify === null) {
+      throw new Error(
+        `Invalid AGY_FAST_DISABLE_VERIFY value ${JSON.stringify(env.AGY_FAST_DISABLE_VERIFY)} (expected: 1|true|yes|on|0|false|no|off).`,
+      );
+    }
+    disableVerify = parsedVerify;
+  } else {
+    disableVerify = false;
+  }
+
   // agy starts plugin servers in the plugin directory; resolve omitted or relative
   // tool `cwd` values against the first valid workspace root without mutating process.cwd().
   // Never silently fall back to the installed plugin directory, the filesystem root or the
   // home directory when roots/list is unavailable.
   let defaultCwd: string | undefined;
+  let mcpWorkspaceRoots: string[] = [];
+
+  const resolveBoundaryRoots = (
+    resolvedCwd: string | undefined,
+  ):
+    | { ok: true; allowedRoots: string[] | undefined; effectiveCwd: string | undefined }
+    | { ok: false; error: string } => {
+    if (workspaceBoundary === "off") {
+      return { ok: true, allowedRoots: undefined, effectiveCwd: resolvedCwd };
+    }
+    if (staticAllowedRoots.length > 0 && mcpWorkspaceRoots.length > 0) {
+      const intersected = intersectCanonicalRoots(staticAllowedRoots, mcpWorkspaceRoots);
+      if (intersected.length === 0) {
+        return {
+          ok: false,
+          error:
+            "Error: Host MCP workspace roots are outside configured AGY_FAST_ALLOWED_ROOTS / --allowed-roots.",
+        };
+      }
+      return { ok: true, allowedRoots: intersected, effectiveCwd: resolvedCwd };
+    }
+    if (staticAllowedRoots.length > 0) {
+      return { ok: true, allowedRoots: staticAllowedRoots, effectiveCwd: resolvedCwd };
+    }
+    if (mcpWorkspaceRoots.length > 0) {
+      return { ok: true, allowedRoots: mcpWorkspaceRoots, effectiveCwd: resolvedCwd };
+    }
+    if (workspaceBoundary === "strict") {
+      return {
+        ok: false,
+        error:
+          "Error: Workspace boundary is in 'strict' mode, but no trusted roots were provided via MCP roots/list or AGY_FAST_ALLOWED_ROOTS / --allowed-roots.",
+      };
+    }
+    // 'auto' without MCP roots/list or static roots: confine all target paths to the call's baseCwd
+    const effectiveCwd = resolvedCwd ?? getProcessCwd();
+    try {
+      return {
+        ok: true,
+        allowedRoots: [canonicalizeBoundaryPathSync(effectiveCwd, [effectiveCwd])],
+        effectiveCwd,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: `Error: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  };
 
   const resolveToolArgs = <T extends { cwd?: string }>(
     args: Record<string, unknown>,
-  ): { ok: true; value: T } | { ok: false; error: string } => {
+  ):
+    | { ok: true; value: T; allowedRoots: string[] | undefined }
+    | { ok: false; error: string } => {
+    const finalize = (
+      value: T,
+    ):
+      | { ok: true; value: T; allowedRoots: string[] | undefined }
+      | { ok: false; error: string } => {
+      const boundary = resolveBoundaryRoots(value.cwd);
+      if (!boundary.ok) return boundary;
+      const nextValue =
+        boundary.effectiveCwd !== undefined && value.cwd === undefined
+          ? ({ ...value, cwd: boundary.effectiveCwd } as T)
+          : value;
+      return { ok: true, value: nextValue, allowedRoots: boundary.allowedRoots };
+    };
     if (args.cwd !== undefined && args.cwd !== null && typeof args.cwd !== "string") {
       return {
         ok: false,
@@ -509,10 +745,7 @@ export function createAgyFastServer(
       rawCwd === "~" || rawCwd.startsWith("~/") || rawCwd.startsWith("~\\");
     if (!rawCwd) {
       if (defaultCwd) {
-        return {
-          ok: true,
-          value: { ...args, cwd: defaultCwd } as unknown as T,
-        };
+        return finalize({ ...args, cwd: defaultCwd } as unknown as T);
       }
       const pluginFallbackDir = detectPluginInstallCwd(
         env,
@@ -532,17 +765,14 @@ export function createAgyFastServer(
           error: `Error: 'cwd' is required because this host did not report a workspace root via MCP roots/list and the MCP server started in ${nonWorkspace.place} (${nonWorkspace.dir}), which is not a workspace. Pass the active workspace root explicitly in 'cwd'.`,
         };
       }
-      return {
-        ok: true,
-        value: { ...args, cwd: undefined } as unknown as T,
-      };
+      return finalize({ ...args, cwd: undefined } as unknown as T);
     }
     if (!path.isAbsolute(rawCwd) && !isHomePath) {
       if (defaultCwd) {
-        return {
-          ok: true,
-          value: { ...args, cwd: path.resolve(defaultCwd, rawCwd) } as unknown as T,
-        };
+        return finalize({
+          ...args,
+          cwd: path.resolve(defaultCwd, rawCwd),
+        } as unknown as T);
       }
       const pluginFallbackDir = detectPluginInstallCwd(
         env,
@@ -563,7 +793,7 @@ export function createAgyFastServer(
         };
       }
     }
-    return { ok: true, value: { ...args, cwd: rawCwd } as unknown as T };
+    return finalize({ ...args, cwd: rawCwd } as unknown as T);
   };
 
   const server = new McpStdioServer({
@@ -581,6 +811,9 @@ export function createAgyFastServer(
       if (rawCwd !== undefined && rawCwd !== null && typeof rawCwd !== "string") {
         return false;
       }
+      if (workspaceBoundary !== "off") {
+        return true;
+      }
       if (typeof rawCwd !== "string" || !rawCwd.trim()) return true;
       const trimmed = rawCwd.trim();
       const isHome =
@@ -588,15 +821,26 @@ export function createAgyFastServer(
       return !path.isAbsolute(trimmed) && !isHome;
     },
     onWorkspaceRoots: (paths) => {
+      const validRoots: string[] = [];
       for (const candidate of paths) {
         try {
           if (fs.statSync(candidate).isDirectory()) {
-            defaultCwd = candidate;
-            return;
+            validRoots.push(candidate);
           }
         } catch {
           // Ignore nonexistent or inaccessible root paths
         }
+      }
+      if (validRoots.length > 0) {
+        mcpWorkspaceRoots = canonicalizeAllowedRootsSync(validRoots);
+        const preferred =
+          staticAllowedRoots.length > 0
+            ? intersectCanonicalRoots(staticAllowedRoots, mcpWorkspaceRoots)
+            : mcpWorkspaceRoots;
+        defaultCwd = preferred[0] ?? validRoots[0];
+      } else {
+        mcpWorkspaceRoots = [];
+        defaultCwd = undefined;
       }
     },
   });
@@ -647,18 +891,21 @@ export function createAgyFastServer(
     async (args) => {
       const resolved = resolveToolArgs<BatchSearchInput>(args);
       if (!resolved.ok) return { text: resolved.error, isError: true };
-      return runBatchSearch(resolved.value);
+      return runBatchSearch(resolved.value, { allowedRoots: resolved.allowedRoots });
     },
   );
   }
 
   if (shouldRegister("apply_edits")) {
     server.registerTool(
-    () => applySchemaCompat(buildApplyEditsToolDefinition(hostCompat)),
+    () => applySchemaCompat(buildApplyEditsToolDefinition(hostCompat, disableVerify)),
     async (args) => {
       const resolved = resolveToolArgs<ApplyEditsInput>(args);
       if (!resolved.ok) return { text: resolved.error, isError: true };
-      return runApplyEdits(resolved.value);
+      return runApplyEdits(resolved.value, {
+        allowedRoots: resolved.allowedRoots,
+        disableVerify,
+      });
     },
   );
   }
@@ -711,7 +958,7 @@ export function createAgyFastServer(
     async (args) => {
       const resolved = resolveToolArgs<ReadSlicesInput>(args);
       if (!resolved.ok) return { text: resolved.error, isError: true };
-      return runReadSlices(resolved.value);
+      return runReadSlices(resolved.value, { allowedRoots: resolved.allowedRoots });
     },
   );
   }
@@ -740,7 +987,7 @@ export function createAgyFastServer(
     async (args) => {
       const resolved = resolveToolArgs<QuickOutlineInput>(args);
       if (!resolved.ok) return { text: resolved.error, isError: true };
-      return runQuickOutline(resolved.value);
+      return runQuickOutline(resolved.value, { allowedRoots: resolved.allowedRoots });
     },
   );
   }
@@ -781,7 +1028,7 @@ export function createAgyFastServer(
     async (args) => {
       const resolved = resolveToolArgs<RunChecksInput>(args);
       if (!resolved.ok) return { text: resolved.error, isError: true };
-      return runChecks(resolved.value);
+      return runChecks(resolved.value, undefined, { allowedRoots: resolved.allowedRoots });
     },
   );
   }

@@ -15,6 +15,13 @@ import {
   fitSectionsToByteBudget,
   sliceSafeChars,
 } from "../utils/output-filter.js";
+import {
+  enforceBoundary,
+  type BoundaryRuntimeOptions,
+  type BoundaryTarget,
+} from "../utils/path-boundary.js";
+
+export type ReadSlicesRuntimeOptions = BoundaryRuntimeOptions;
 
 export interface SliceRequest {
   path: string;
@@ -2803,6 +2810,7 @@ function packOutlineToBudget(
 
 export async function runReadSlices(
   input: ReadSlicesInput,
+  options: ReadSlicesRuntimeOptions = {},
 ): Promise<{ text: string; isError: boolean }> {
   const corruptedItems: CorruptedItem[] = [];
   let outlines: string[] = [];
@@ -3042,6 +3050,26 @@ export async function runReadSlices(
   }
 
   const baseCwd = resolvePath(input.cwd || process.cwd());
+  const boundaryTargets: BoundaryTarget[] = [{ path: baseCwd, label: "cwd" }];
+  for (let i = 0; i < outlines.length; i++) {
+    boundaryTargets.push({
+      path: resolvePath(outlines[i]!, baseCwd),
+      label: `outlines[${i}]`,
+    });
+  }
+  for (let i = 0; i < slices.length; i++) {
+    const req = slices[i];
+    if (req && typeof req.path === "string" && req.path.trim()) {
+      boundaryTargets.push({
+        path: resolvePath(req.path, baseCwd),
+        label: `slices[${i}].path`,
+      });
+    }
+  }
+  const boundary = await enforceBoundary(options.allowedRoots, boundaryTargets);
+  if (!boundary.ok) {
+    return { text: `Error: ${boundary.error}`, isError: true };
+  }
   const rawMaxChars = Number(input.maxChars ?? 8_500);
   const maxChars = Number.isFinite(rawMaxChars)
     ? Math.max(1000, Math.min(DEFAULT_INLINE_MAX_BYTES, Math.trunc(rawMaxChars)))
@@ -3243,6 +3271,7 @@ export async function runReadSlices(
 
 export async function runQuickOutline(
   input: QuickOutlineInput,
+  options: ReadSlicesRuntimeOptions = {},
 ): Promise<{ text: string; isError: boolean }> {
   const rawInput = input as Record<string, unknown> | undefined;
   const rawPaths =
@@ -3335,9 +3364,12 @@ export async function runQuickOutline(
     };
   }
 
-  return runReadSlices({
-    cwd: input?.cwd,
-    outlines: paths,
-    maxChars: input?.maxChars,
-  });
+  return runReadSlices(
+    {
+      cwd: input?.cwd,
+      outlines: paths,
+      maxChars: input?.maxChars,
+    },
+    options,
+  );
 }

@@ -29,6 +29,11 @@ import {
   fitSectionsToByteBudget,
   sliceSafeChars,
 } from "../utils/output-filter.js";
+import {
+  assertPathWithinAllowedRoots,
+  enforceBoundary,
+  type BoundaryRuntimeOptions,
+} from "../utils/path-boundary.js";
 
 export type SearchQueryType = "text" | "regex" | "glob" | "fuzzy" | "git";
 
@@ -57,7 +62,7 @@ const DEFAULT_BATCH_SEARCH_CALL_TIMEOUT_MS = 60_000;
 const DEFAULT_WALK_TIMEOUT_MS = 12_000;
 const DEFAULT_WALK_MAX_DIRS = 20_000;
 
-export interface BatchSearchRuntimeOptions {
+export interface BatchSearchRuntimeOptions extends BoundaryRuntimeOptions {
   forceNodeFallback?: boolean;
   /** Wall-clock soft budget for the entire batch_search call (default 60_000 ms). */
   callTimeoutMs?: number;
@@ -108,6 +113,7 @@ const FORBIDDEN_GIT_GLOBAL_FLAGS = new Set([
   "--upload-pack",
   "--git-dir",
   "--work-tree",
+  "--no-index",
 ]);
 
 const ALLOWED_BRANCH_BOOL_FLAGS = new Set([
@@ -268,6 +274,7 @@ export function validateReadonlyGitArgs(pattern: string): string[] {
       flagName === "--ext" ||
       flagName.startsWith("--ext-") ||
       flagName.startsWith("--textc") ||
+      flagName.startsWith("--no-ind") ||
       (arg.startsWith("-c") && arg.length > 2)
     ) {
       throw new Error(`Flag '${arg}' is not allowed in read-only git query`);
@@ -1676,12 +1683,85 @@ function hardenGitExecArgs(validatedArgs: string[]): string[] {
   ];
 }
 
+function looksLikeExternalGitPathArg(arg: string): boolean {
+  const trimmed = arg.trim();
+  if (!trimmed) return false;
+  // Strip optional git pathspec magic prefixes like `:(top,icase)path` or `:/path`
+  let body = trimmed;
+  if (body.startsWith(":(")) {
+    const close = body.indexOf(")");
+    if (close !== -1) body = body.slice(close + 1);
+  } else if (body.startsWith(":/")) {
+    body = body.slice(2);
+  }
+  if (
+    body === "~" ||
+    body.startsWith("~/") ||
+    body.startsWith("~\\") ||
+    body.startsWith("/") ||
+    body.startsWith("\\") ||
+    /^[A-Za-z]:/.test(body)
+  ) {
+    return true;
+  }
+  // Block `..` as a path segment while preserving revision ranges like `HEAD..main` or `v1...v2`
+  if (/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(body)) {
+    return true;
+  }
+  return false;
+}
+
+async function validateGitQueryArgsWithinBoundary(
+  validatedArgs: string[],
+  searchRoot: string,
+  canonicalRoots: readonly string[],
+): Promise<void> {
+  // validatedArgs is ["--no-pager", subcmd, ...rest]
+  const rest = validatedArgs.slice(2);
+  let afterDoubleDash = false;
+  for (const arg of rest) {
+    if (!afterDoubleDash && arg === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (!afterDoubleDash && arg.startsWith("-")) {
+      continue;
+    }
+    if (looksLikeExternalGitPathArg(arg)) {
+      throw new Error(
+        `Git argument '${arg}' is not allowed under workspace boundary (external or parent-traversal paths are blocked)`,
+      );
+    }
+    // If the argument resolves to an existing entry (including symlinks) under searchRoot,
+    // verify its physical target stays inside the allowed workspace boundary.
+    const candidatePath = path.resolve(searchRoot, arg);
+    let exists = false;
+    try {
+      await fs.lstat(candidatePath);
+      exists = true;
+    } catch {
+      exists = false;
+    }
+    if (exists) {
+      await assertPathWithinAllowedRoots(
+        candidatePath,
+        canonicalRoots,
+        `git path argument '${arg}'`,
+      );
+    }
+  }
+}
+
 async function runGitQuery(
   query: SearchQuery,
   searchRoot: string,
   budget: QueryBudgetContext,
+  canonicalRoots?: readonly string[],
 ): Promise<string> {
   const gitArgs = validateReadonlyGitArgs(query.pattern);
+  if (canonicalRoots && canonicalRoots.length > 0) {
+    await validateGitQueryArgsWithinBoundary(gitArgs, searchRoot, canonicalRoots);
+  }
   const execArgs = hardenGitExecArgs(gitArgs);
   const remainingMs = getRemainingMs(budget.callDeadline);
   if (remainingMs <= 0) {
@@ -2342,6 +2422,8 @@ async function executeSingleQuery(
   baseCwd: string,
   useRg: boolean,
   budget: QueryBudgetContext,
+  canonicalRoots?: readonly string[],
+  resolvedQueryPath?: string,
 ): Promise<ExecutedQuerySection> {
   const header = `## Query ${index + 1} [${query.type}] ${query.pattern}${query.path ? ` (in ${query.path})` : ""}`;
   try {
@@ -2377,7 +2459,7 @@ async function executeSingleQuery(
         ),
       );
     }
-    const searchRoot = query.path ? resolvePath(query.path, baseCwd) : baseCwd;
+    const searchRoot = resolvedQueryPath ?? (query.path ? resolvePath(query.path, baseCwd) : baseCwd);
     let targetStat;
     try {
       targetStat = await fs.stat(searchRoot);
@@ -2387,7 +2469,7 @@ async function executeSingleQuery(
 
     if (query.type === "git") {
       const gitCwd = targetStat.isFile() ? path.dirname(searchRoot) : searchRoot;
-      const out = await runGitQuery(query, gitCwd, budget);
+      const out = await runGitQuery(query, gitCwd, budget, canonicalRoots);
       return { header, text: `${header}\n${out}` };
     }
 
@@ -2540,6 +2622,19 @@ export async function runBatchSearch(
   const queries = rawQueries as unknown as SearchQuery[];
 
   const baseCwd = resolvePath(input.cwd || process.cwd());
+  const boundaryTargets = [
+    { path: baseCwd, label: "cwd" },
+    ...queries.map((q, i) => ({
+      path: q && typeof q.path === "string" && q.path.trim() ? resolvePath(q.path, baseCwd) : baseCwd,
+      label: q && typeof q.path === "string" && q.path.trim() ? `queries[${i}].path` : "cwd",
+    })),
+  ];
+  const boundary = await enforceBoundary(options.allowedRoots, boundaryTargets);
+  if (!boundary.ok) {
+    return { text: `Error: ${boundary.error}`, isError: true };
+  }
+  const canonicalRoots = boundary.canonicalRoots;
+  const resolvedQueryPaths = boundary.resolvedTargets.slice(1);
   try {
     const st = await fs.stat(baseCwd);
     if (!st.isDirectory()) {
@@ -2582,7 +2677,17 @@ export async function runBatchSearch(
   };
 
   const executed = await Promise.all(
-    queries.map((q, idx) => executeSingleQuery(q, idx, baseCwd, useRg, budget)),
+    queries.map((q, idx) =>
+      executeSingleQuery(
+        q,
+        idx,
+        baseCwd,
+        useRg,
+        budget,
+        canonicalRoots,
+        resolvedQueryPaths[idx],
+      ),
+    ),
   );
 
   const separator = "\n\n";

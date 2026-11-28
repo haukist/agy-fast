@@ -28,6 +28,16 @@ import {
   truncateHeadTailWithByteNotice,
   truncateWithByteNotice,
 } from "../utils/output-filter.js";
+import {
+  assertPathWithinAllowedRoots,
+  enforceBoundary,
+  type BoundaryRuntimeOptions,
+} from "../utils/path-boundary.js";
+
+export interface ApplyEditsRuntimeOptions extends BoundaryRuntimeOptions {
+  /** Disable inline verify shell command execution (recommended when separating file edits from shell permissions). */
+  disableVerify?: boolean;
+}
 
 export interface EditHunk {
   target: string;
@@ -1092,6 +1102,7 @@ function formatBestEffortPartialResult(params: {
 
 export async function runApplyEdits(
   input: ApplyEditsInput,
+  options: ApplyEditsRuntimeOptions = {},
 ): Promise<{ text: string; isError: boolean }> {
   const parsedEdits = parseMaybeJsonArray(input?.edits);
   if (!parsedEdits.ok) {
@@ -1202,6 +1213,14 @@ export async function runApplyEdits(
   // Validate optional verify spec up front before touching any files on disk
   let validatedVerify: VerifySpec | null = null;
   if (input.verify !== undefined) {
+    const hasNonEmptyVerify =
+      typeof input.verify === "string" ? Boolean(input.verify.trim()) : true;
+    if (options.disableVerify && hasNonEmptyVerify) {
+      return {
+        text: "Validation failed (0 files modified):\n- 'verify' shell execution is disabled (AGY_FAST_DISABLE_VERIFY / --disable-verify).",
+        isError: true,
+      };
+    }
     if (typeof input.verify === "string") {
       if (input.verify.trim()) {
         validatedVerify = { command: input.verify };
@@ -1252,6 +1271,21 @@ export async function runApplyEdits(
   }
 
   const baseCwd = resolvePath(input.cwd || process.cwd());
+  const preTargets = [{ path: baseCwd, label: "cwd" }];
+  if (!input.dryRun && validatedVerify?.cwd) {
+    preTargets.push({
+      path: resolvePath(validatedVerify.cwd, baseCwd),
+      label: "'verify.cwd'",
+    });
+  }
+  const preBoundary = await enforceBoundary(options.allowedRoots, preTargets);
+  if (!preBoundary.ok) {
+    return {
+      text: `Validation failed (0 files modified):\n- ${preBoundary.error}`,
+      isError: true,
+    };
+  }
+  const canonicalRoots = preBoundary.canonicalRoots;
 
   if (!input.dryRun && validatedVerify?.cwd) {
     const resolvedVerifyCwd = resolvePath(validatedVerify.cwd, baseCwd);
@@ -1298,13 +1332,25 @@ export async function runApplyEdits(
     }
 
     const absPath = resolvePath(entry.path, baseCwd);
-    const writeTargetPath = await canonicalizeTargetPath(absPath);
     const relPath = toPosixPath(path.relative(baseCwd, absPath)) || path.basename(absPath);
     if (entry.hunkAliasErrors && entry.hunkAliasErrors.length > 0) {
       for (const err of entry.hunkAliasErrors) {
         errors.push(`${relPath} hunk #${err.hunkIndex + 1}: ${err.message}`);
       }
       continue;
+    }
+    let writeTargetPath: string;
+    if (canonicalRoots) {
+      try {
+        // Validate boundary before any other filesystem work (blocks UNC/device/symlink escapes)
+        await assertPathWithinAllowedRoots(absPath, canonicalRoots, `'${relPath}'`);
+      } catch (err) {
+        errors.push(err instanceof Error ? err.message : String(err));
+        continue;
+      }
+      writeTargetPath = await canonicalizeTargetPath(absPath);
+    } else {
+      writeTargetPath = await canonicalizeTargetPath(absPath);
     }
     if (isGitInternalPath(absPath) || isGitInternalPath(writeTargetPath)) {
       errors.push(`${relPath}: refusing to modify Git internal metadata path (.git)`);

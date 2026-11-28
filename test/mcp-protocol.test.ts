@@ -442,6 +442,7 @@ describe("MCP Stdio Server end-to-end", () => {
 
     // Startup handshake (initialize -> notifications/initialized -> tools/list) must be strictly
     // unidirectional (0 server-initiated roots/list frames) so it cannot wedge client Connect().
+    // When workspace boundary is disabled, explicit absolute cwd also skips lazy roots/list completely.
     const handshakeRes = await sendMessagesToServer(
       [
         {
@@ -456,7 +457,6 @@ describe("MCP Stdio Server end-to-end", () => {
         },
         { jsonrpc: "2.0", method: "notifications/initialized" },
         { jsonrpc: "2.0", id: 2, method: "tools/list" },
-        // Explicit absolute cwd also skips lazy roots/list completely
         {
           jsonrpc: "2.0",
           id: 3,
@@ -464,6 +464,7 @@ describe("MCP Stdio Server end-to-end", () => {
           params: { name: "read_slices", arguments: { cwd: tmpDir, outlines: ["demo.ts"] } },
         },
       ].map((m) => `${JSON.stringify(m)}\n`),
+      { AGY_FAST_WORKSPACE_BOUNDARY: "off" },
     );
     assert.equal(handshakeRes.code, 0);
     assert.equal(handshakeRes.stderr, "");

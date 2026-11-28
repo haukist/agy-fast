@@ -27,6 +27,13 @@ import {
   truncateWithNotice,
   type PreparedCompactCommandOutput,
 } from "../utils/output-filter.js";
+import {
+  enforceBoundary,
+  type BoundaryRuntimeOptions,
+  type BoundaryTarget,
+} from "../utils/path-boundary.js";
+
+export type RunChecksRuntimeOptions = BoundaryRuntimeOptions;
 
 export interface CheckCommandSpec {
   name?: string;
@@ -83,6 +90,7 @@ async function mapWithConcurrency<T, R>(
 export async function runChecks(
   input: RunChecksInput,
   budgetMs = MCP_CALL_BUDGET_SEC * 1000,
+  options: RunChecksRuntimeOptions = {},
 ): Promise<{ text: string; isError: boolean }> {
   const parsedCommands = parseMaybeJsonArray(input?.commands);
   if (!parsedCommands.ok) {
@@ -157,6 +165,20 @@ export async function runChecks(
   }
 
   const baseCwd = resolvePath(input.cwd || process.cwd());
+  const cwdTargets: BoundaryTarget[] = [{ path: baseCwd, label: "cwd" }];
+  for (let i = 0; i < rawCommands.length; i++) {
+    const raw = rawCommands[i];
+    if (isPlainObject(raw) && typeof raw.cwd === "string" && raw.cwd.trim()) {
+      cwdTargets.push({
+        path: resolvePath(raw.cwd.trim(), baseCwd),
+        label: `commands[${i}].cwd`,
+      });
+    }
+  }
+  const boundary = await enforceBoundary(options.allowedRoots, cwdTargets);
+  if (!boundary.ok) {
+    return { text: `Error: ${boundary.error}`, isError: true };
+  }
   try {
     const st = await fs.stat(baseCwd);
     if (!st.isDirectory()) {
