@@ -429,7 +429,7 @@ describe("apply_edits", () => {
     ];
     await fs.writeFile(bigPath, lines.join("\n") + "\n", "utf8");
 
-    // 1. Exact target exists outside startLine..endLine -> reports exact drifted line
+    // 1. Unique exact target outside startLine..endLine auto-recovers with drift note
     const driftRes = await runApplyEdits({
       cwd: tmpDir,
       edits: [
@@ -446,8 +446,9 @@ describe("apply_edits", () => {
         },
       ],
     });
-    assert.equal(driftRes.isError, true);
-    assert.match(driftRes.text, /Exact match found outside range at L86-L87/);
+    assert.equal(driftRes.isError, false);
+    assert.match(driftRes.text, /\[note: matched outside lines 1-40 -> L86-L87\]/);
+    assert.match(await fs.readFile(bigPath, "utf8"), /const answer = 99;/);
 
     // 2. Wide range (>26 lines) mismatch uses closest-region snippet instead of dumping 85 lines
     const wideRes = await runApplyEdits({
@@ -1034,9 +1035,10 @@ describe("apply_edits", () => {
     assert.match(multiWithNl.text, /Exact match found outside range at L10-L12, L20-L22 —/);
     assert.doesNotMatch(multiWithNl.text, /L10-L13/);
 
-    // 3. Single-line target WITHOUT trailing newline -> L10 (NOT L10-L10)
+    // 3. Unique single-line target WITHOUT trailing newline auto-recovers with L13 (NOT L13-L13)
     const singleNoNl = await runApplyEdits({
       cwd: tmpDir,
+      dryRun: true,
       edits: [
         {
           path: "drift-ranges.ts",
@@ -1051,13 +1053,14 @@ describe("apply_edits", () => {
         },
       ],
     });
-    assert.equal(singleNoNl.isError, true);
-    assert.match(singleNoNl.text, /Exact match found outside range at L13 —/);
+    assert.equal(singleNoNl.isError, false);
+    assert.match(singleNoNl.text, /\[note: matched outside lines 1-5 -> L13\]/);
     assert.doesNotMatch(singleNoNl.text, /L13-L13/);
 
-    // 4. Single-line target WITH trailing newline -> L13 (NOT L13-L14)
+    // 4. Unique single-line target WITH trailing newline auto-recovers with L13 (NOT L13-L14)
     const singleWithNl = await runApplyEdits({
       cwd: tmpDir,
+      dryRun: true,
       edits: [
         {
           path: "drift-ranges.ts",
@@ -1072,8 +1075,8 @@ describe("apply_edits", () => {
         },
       ],
     });
-    assert.equal(singleWithNl.isError, true);
-    assert.match(singleWithNl.text, /Exact match found outside range at L13 —/);
+    assert.equal(singleWithNl.isError, false);
+    assert.match(singleWithNl.text, /\[note: matched outside lines 1-5 -> L13\]/);
     assert.doesNotMatch(singleWithNl.text, /L13-L14/);
 
     // 5. Ambiguous multi-line match without startLine/endLine reports full ranges
@@ -1120,6 +1123,11 @@ describe("apply_edits", () => {
     const failAbs = path.join(batchDir, failRel);
     const failLines = [
       ...Array.from({ length: 30 }, (_, i) => `const header_${i + 1} = ${i + 1};`),
+      "export function criticalWidget() {",
+      "  const mode = 'production';",
+      "  return mode;",
+      "}",
+      "// duplicate block so outside-range drift remains ambiguous and fails",
       "export function criticalWidget() {",
       "  const mode = 'production';",
       "  return mode;",
@@ -2109,5 +2117,89 @@ describe("apply_edits", () => {
     assert.equal(wrongHunkKeys.isError, true);
     assert.match(wrongHunkKeys.text, /'target' must be a non-empty string/);
     assert.match(wrongHunkKeys.text, /\nExample: \{"edits":/);
+  });
+
+  it("auto-recovers unique drifted matches (including past-EOF startLine) and keeps ambiguous/replaceAll/overlap safe", async () => {
+    const file = path.join(tmpDir, "drift-recovery.ts");
+    const initial = [
+      "const a = 1;",
+      "const dup = 'same';",
+      "const b = 2;",
+      "const dup = 'same';",
+      "const c = 3;",
+    ].join("\n") + "\n";
+    await fs.writeFile(file, initial, "utf8");
+
+    // 1. Unique match with past-EOF startLine succeeds with drift note AND still runs verify
+    const recovered = await runApplyEdits({
+      cwd: tmpDir,
+      verify: `${JSON.stringify(process.execPath)} -e "console.log('VERIFY_RAN')"`,
+      edits: [
+        {
+          path: "drift-recovery.ts",
+          hunks: [
+            { startLine: 50, endLine: 60, target: "const a = 1;", replacement: "const a = 10;" },
+            { startLine: 1, endLine: 2, target: "const c = 3;", replacement: "const c = 30;" },
+          ],
+        },
+      ],
+    });
+    assert.equal(recovered.isError, false);
+    assert.match(recovered.text, /hunk #1 matched outside lines 50-60 -> L1/);
+    assert.match(recovered.text, /hunk #2 matched outside lines 1-2 -> L5/);
+    assert.match(recovered.text, /Verify \[PASS/);
+    assert.match(await fs.readFile(file, "utf8"), /const a = 10;[\s\S]*const c = 30;/);
+
+    // 2. Ambiguous outside-range match still fails safely
+    const ambiguous = await runApplyEdits({
+      cwd: tmpDir,
+      edits: [
+        {
+          path: "drift-recovery.ts",
+          hunks: [{ startLine: 5, endLine: 5, target: "const dup = 'same';", replacement: "const dup = 'x';" }],
+        },
+      ],
+    });
+    assert.equal(ambiguous.isError, true);
+    assert.match(ambiguous.text, /Exact match found outside range at L2, L4/);
+
+    // 3. replaceAll: true does NOT widen outside the requested line window even when unique
+    const scopedReplaceAll = await runApplyEdits({
+      cwd: tmpDir,
+      edits: [
+        {
+          path: "drift-recovery.ts",
+          hunks: [
+            {
+              startLine: 1,
+              endLine: 2,
+              target: "const b = 2;",
+              replacement: "const b = 20;",
+              replaceAll: true,
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(scopedReplaceAll.isError, true);
+    assert.match(scopedReplaceAll.text, /Exact match found outside range at L3/);
+    assert.match(await fs.readFile(file, "utf8"), /const b = 2;/);
+
+    // 4. Overlap after drift recovery is still rejected safely
+    const overlapping = await runApplyEdits({
+      cwd: tmpDir,
+      edits: [
+        {
+          path: "drift-recovery.ts",
+          hunks: [
+            { startLine: 1, endLine: 2, target: "const b = 2;", replacement: "const b = 200;" },
+            { startLine: 4, endLine: 5, target: "b = 2;", replacement: "b = 300;" },
+          ],
+        },
+      ],
+    });
+    assert.equal(overlapping.isError, true);
+    assert.match(overlapping.text, /overlap near line 3/);
+    assert.match(await fs.readFile(file, "utf8"), /const b = 2;/);
   });
 });

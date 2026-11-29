@@ -2667,6 +2667,7 @@ ${snippet.join("\n")}`;
 function planHunksForContent(normalizedContent, hunks, displayPath) {
   const lineStarts = computeLineStarts(normalizedContent);
   const spans = [];
+  const driftNotes = [];
   const errors = [];
   for (let idx = 0; idx < hunks.length; idx++) {
     const hunk = hunks[idx];
@@ -2722,7 +2723,19 @@ function planHunksForContent(normalizedContent, hunks, displayPath) {
           globalOffsets.push(found);
           gPos = found + Math.max(1, normTarget.length);
         }
-        if (globalOffsets.length > 0) {
+        if (globalOffsets.length === 1 && !hunk.replaceAll) {
+          const matchedOffset = globalOffsets[0];
+          foundOffsets.push(matchedOffset);
+          const actualRange = formatMatchLineRange(
+            lineStarts,
+            matchedOffset,
+            normTarget.length
+          );
+          const hunkLabel = hunks.length > 1 ? `hunk #${idx + 1} ` : "";
+          driftNotes.push(
+            `${hunkLabel}matched outside lines ${hunk.startLine ?? 1}-${hunk.endLine ?? lineStarts.length} -> ${actualRange}`
+          );
+        } else if (globalOffsets.length > 0) {
           const hitLines = globalOffsets.map((o) => formatMatchLineRange(lineStarts, o, normTarget.length)).join(", ");
           hint = ` Exact match found outside range at ${hitLines} \u2014 adjust startLine/endLine or omit them.`;
         } else {
@@ -2737,10 +2750,12 @@ function planHunksForContent(normalizedContent, hunks, displayPath) {
       } else {
         hint = findClosestRegionSnippet(normalizedContent, normTarget);
       }
-      errors.push(
-        `${displayPath} hunk #${idx + 1}: target text not found${rangeNote}.${hint}`
-      );
-      continue;
+      if (foundOffsets.length === 0) {
+        errors.push(
+          `${displayPath} hunk #${idx + 1}: target text not found${rangeNote}.${hint}`
+        );
+        continue;
+      }
     }
     if (foundOffsets.length > 1 && !hunk.replaceAll) {
       const lines = foundOffsets.slice(0, 10).map((o) => formatMatchLineRange(lineStarts, o, normTarget.length, "")).join(", ");
@@ -2759,7 +2774,7 @@ function planHunksForContent(normalizedContent, hunks, displayPath) {
     }
   }
   if (errors.length > 0) {
-    return { newNormalized: normalizedContent, appliedMatches: 0, spans: [], errors };
+    return { newNormalized: normalizedContent, appliedMatches: 0, spans: [], driftNotes: [], errors };
   }
   spans.sort((a, b) => a.start - b.start || a.end - b.end);
   for (let i = 1; i < spans.length; i++) {
@@ -2773,7 +2788,7 @@ function planHunksForContent(normalizedContent, hunks, displayPath) {
     }
   }
   if (errors.length > 0) {
-    return { newNormalized: normalizedContent, appliedMatches: 0, spans: [], errors };
+    return { newNormalized: normalizedContent, appliedMatches: 0, spans: [], driftNotes: [], errors };
   }
   const pieces = [];
   let cursor = 0;
@@ -2787,6 +2802,7 @@ function planHunksForContent(normalizedContent, hunks, displayPath) {
     newNormalized: pieces.join(""),
     appliedMatches: spans.length,
     spans,
+    driftNotes,
     errors: []
   };
 }
@@ -3643,7 +3659,8 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
       hunkCount: planned.appliedMatches,
       lineDelta,
       created: false,
-      isNoOp
+      isNoOp,
+      driftNotes: planned.driftNotes
     });
   }
   const bestEffort = Boolean(input.bestEffort);
@@ -3682,12 +3699,13 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
     }
   }
   const summaryLines = plans.map((p) => {
+    const driftSuffix = p.driftNotes && p.driftNotes.length > 0 ? ` [note: ${p.driftNotes.join("; ")}]` : "";
     if (p.isNoOp) {
-      return `- ${p.relPath}: unchanged (no-op: replacement identical to target)`;
+      return `- ${p.relPath}: unchanged (no-op: replacement identical to target)${driftSuffix}`;
     }
     const deltaStr = p.lineDelta >= 0 ? `+${p.lineDelta}` : `${p.lineDelta}`;
     const action = p.created ? "created" : `updated (${p.hunkCount} match${p.hunkCount === 1 ? "" : "es"})`;
-    return `- ${p.relPath}: ${action}, lines ${deltaStr}`;
+    return `- ${p.relPath}: ${action}, lines ${deltaStr}${driftSuffix}`;
   });
   const noOpCount = plans.filter((p) => p.isNoOp).length;
   const writtenCount = plans.length - noOpCount;

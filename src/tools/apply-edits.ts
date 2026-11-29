@@ -91,6 +91,7 @@ interface PlannedWrite {
   lineDelta: number;
   created: boolean;
   isNoOp: boolean;
+  driftNotes?: string[];
 }
 
 function computeLineStarts(text: string): number[] {
@@ -371,9 +372,16 @@ function planHunksForContent(
   normalizedContent: string,
   hunks: EditHunk[],
   displayPath: string,
-): { newNormalized: string; appliedMatches: number; spans: MatchSpan[]; errors: string[] } {
+): {
+  newNormalized: string;
+  appliedMatches: number;
+  spans: MatchSpan[];
+  driftNotes: string[];
+  errors: string[];
+} {
   const lineStarts = computeLineStarts(normalizedContent);
   const spans: MatchSpan[] = [];
+  const driftNotes: string[] = [];
   const errors: string[] = [];
 
   for (let idx = 0; idx < hunks.length; idx++) {
@@ -440,7 +448,19 @@ function planHunksForContent(
           globalOffsets.push(found);
           gPos = found + Math.max(1, normTarget.length);
         }
-        if (globalOffsets.length > 0) {
+        if (globalOffsets.length === 1 && !hunk.replaceAll) {
+          const matchedOffset = globalOffsets[0]!;
+          foundOffsets.push(matchedOffset);
+          const actualRange = formatMatchLineRange(
+            lineStarts,
+            matchedOffset,
+            normTarget.length,
+          );
+          const hunkLabel = hunks.length > 1 ? `hunk #${idx + 1} ` : "";
+          driftNotes.push(
+            `${hunkLabel}matched outside lines ${hunk.startLine ?? 1}-${hunk.endLine ?? lineStarts.length} -> ${actualRange}`,
+          );
+        } else if (globalOffsets.length > 0) {
           const hitLines = globalOffsets
             .map((o) => formatMatchLineRange(lineStarts, o, normTarget.length))
             .join(", ");
@@ -460,10 +480,12 @@ function planHunksForContent(
       } else {
         hint = findClosestRegionSnippet(normalizedContent, normTarget);
       }
-      errors.push(
-        `${displayPath} hunk #${idx + 1}: target text not found${rangeNote}.${hint}`,
-      );
-      continue;
+      if (foundOffsets.length === 0) {
+        errors.push(
+          `${displayPath} hunk #${idx + 1}: target text not found${rangeNote}.${hint}`,
+        );
+        continue;
+      }
     }
 
     if (foundOffsets.length > 1 && !hunk.replaceAll) {
@@ -488,7 +510,7 @@ function planHunksForContent(
   }
 
   if (errors.length > 0) {
-    return { newNormalized: normalizedContent, appliedMatches: 0, spans: [], errors };
+    return { newNormalized: normalizedContent, appliedMatches: 0, spans: [], driftNotes: [], errors };
   }
 
   spans.sort((a, b) => a.start - b.start || a.end - b.end);
@@ -504,7 +526,7 @@ function planHunksForContent(
   }
 
   if (errors.length > 0) {
-    return { newNormalized: normalizedContent, appliedMatches: 0, spans: [], errors };
+    return { newNormalized: normalizedContent, appliedMatches: 0, spans: [], driftNotes: [], errors };
   }
 
   const pieces: string[] = [];
@@ -520,6 +542,7 @@ function planHunksForContent(
     newNormalized: pieces.join(""),
     appliedMatches: spans.length,
     spans,
+    driftNotes,
     errors: [],
   };
 }
@@ -1582,6 +1605,7 @@ export async function runApplyEdits(
       lineDelta,
       created: false,
       isNoOp,
+      driftNotes: planned.driftNotes,
     });
   }
 
@@ -1629,14 +1653,18 @@ export async function runApplyEdits(
   }
 
   const summaryLines = plans.map((p) => {
+    const driftSuffix =
+      p.driftNotes && p.driftNotes.length > 0
+        ? ` [note: ${p.driftNotes.join("; ")}]`
+        : "";
     if (p.isNoOp) {
-      return `- ${p.relPath}: unchanged (no-op: replacement identical to target)`;
+      return `- ${p.relPath}: unchanged (no-op: replacement identical to target)${driftSuffix}`;
     }
     const deltaStr = p.lineDelta >= 0 ? `+${p.lineDelta}` : `${p.lineDelta}`;
     const action = p.created
       ? "created"
       : `updated (${p.hunkCount} match${p.hunkCount === 1 ? "" : "es"})`;
-    return `- ${p.relPath}: ${action}, lines ${deltaStr}`;
+    return `- ${p.relPath}: ${action}, lines ${deltaStr}${driftSuffix}`;
   });
   const noOpCount = plans.filter((p) => p.isNoOp).length;
   const writtenCount = plans.length - noOpCount;
