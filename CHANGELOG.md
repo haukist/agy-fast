@@ -5,6 +5,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.3.3] - 2026-11-29
+
+First release of the `haukist/agy-fast` fork.
+
+### Security
+
+- Enforce workspace boundaries on file-access and edit paths (`--workspace-boundary`, `--allowed-roots` / `AGY_FAST_ALLOWED_ROOTS`) and add `--disable-verify` to turn off `apply_edits.verify`. See `SECURITY.md` for the limits.
+- Stop `install.ps1` and the `SessionStart` hook from loading a plugin out of the current working directory, and check the `plugin.json` name before running local code.
+- Disable background auto-update by default and restrict update sources to `https://github.com/<owner>/<repo>` unless `AGY_FAST_ALLOW_CUSTOM_REPO=1` is set.
+
+### Changed
+
+- Point the default update source and the one-command installers at the `haukist/agy-fast` fork, and align the READMEs with the opt-in updater.
+
+---
+
 ## [0.3.2] - 2026-11-26
 
 ### Added

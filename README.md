@@ -10,15 +10,10 @@
 
 **Latency, Token-Quota & Tool-Call Accelerator Plugin for Google Antigravity**
 
-[![Version](https://img.shields.io/github/v/tag/INK-Q/agy-fast?label=version&sort=semver&style=flat-square&color=38BDF8&labelColor=0F172A)](CHANGELOG.md)
-[![npm](https://img.shields.io/npm/v/agy-fast?style=flat-square&logo=npm&logoColor=white&color=CB3837&labelColor=0F172A)](https://www.npmjs.com/package/agy-fast)
-[![GitHub Stars](https://img.shields.io/github/stars/INK-Q/agy-fast?style=flat-square&color=FACC15&labelColor=0F172A)](https://github.com/INK-Q/agy-fast/stargazers)
 [![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20-22C55E?style=flat-square&logo=node.js&logoColor=white&labelColor=0F172A)](#quick-start)
 [![Runtime Dependencies: 0](https://img.shields.io/badge/runtime%20deps-0-38BDF8?style=flat-square&labelColor=0F172A)](#how-it-works)
 [![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-64748B?style=flat-square&labelColor=0F172A)](#quick-start)
 [![MIT License](https://img.shields.io/badge/license-MIT-22C55E?style=flat-square&labelColor=0F172A)](LICENSE)
-[![Glama MCP Server](https://glama.ai/mcp/servers/INK-Q/agy-fast/badges/score.svg)](https://glama.ai/mcp/servers/INK-Q/agy-fast)
-[![HOL Guard Verified](https://img.shields.io/endpoint?url=https%3A%2F%2Fhol.org%2Fapi%2Fregistry%2Fbadges%2Fplugin%3Fslug%3Dink-q%252Fagy-fast%26metric%3Dscore&style=flat-square&labelColor=0F172A)](https://hol.org/registry/plugins/ink-q%2Fagy-fast?utm_source=hol_marketplace&utm_medium=plugins_badge&utm_campaign=plugins&utm_content=ink-q%2Fagy-fast&ref=plugin-author-5dc88d78)
 
 English · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) · [Quick Start](#quick-start) · [Benchmarks](#real-world-benchmarks) · [MCP Tools](#the-5-mcp-tools) · [Analysis Report](docs/ANALYSIS_REPORT.md) · [Changelog](CHANGELOG.md)
 
@@ -36,6 +31,9 @@ English · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) ·
   <img src="assets/demo-before-after.gif" alt="agy-fast Before vs. After multi-file workflow comparison: 6 turns (48.2s) reduced to 2 turns (14.1s) with 0 disk spills" width="100%" />
 </p>
 
+> [!NOTE]
+> This is [haukist/agy-fast](https://github.com/haukist/agy-fast), a fork of [INK-Q/agy-fast](https://github.com/INK-Q/agy-fast) with additional security hardening. Installers and the updater use this fork. The `agy-fast` package on npm belongs to the upstream project and does not include this fork's changes.
+
 ## Quick Start
 
 **Requirements:** **Node.js >= 20** (no `npm install` needed — pre-built, unminified zero-dependency ESM bundles are included in `dist/`). Optional: [`ripgrep` (`rg`)](https://github.com/BurntSushi/ripgrep) for faster code search (automatically falls back to pure Node.js when absent).
@@ -46,17 +44,12 @@ Installs runtime files to `~/.gemini/config/plugins/agy-fast`, runs `agy plugin 
 
 **macOS / Linux:**
 ```bash
-curl -fsSL https://raw.githubusercontent.com/INK-Q/agy-fast/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/haukist/agy-fast/main/install.sh | sh
 ```
 
 **Windows (PowerShell):**
 ```powershell
-irm https://raw.githubusercontent.com/INK-Q/agy-fast/main/install.ps1 | iex
-```
-
-**Any OS (via npm / `npx`):**
-```bash
-npx -y agy-fast install
+irm https://raw.githubusercontent.com/haukist/agy-fast/main/install.ps1 | iex
 ```
 
 > [!TIP]
@@ -71,27 +64,27 @@ npx -y agy-fast install
 > *(Official `agy` flag that auto-approves all tool permission requests without prompting — use only in trusted repositories, or pair with `--sandbox`.)*
 
 <details>
-<summary>More installation options (standalone MCP via <code>npx</code>, local clone, direct git clone, <code>agy</code> CLI, per-repo team install, or ask Antigravity)</summary>
+<summary>More installation options (standalone MCP server, local clone, direct git clone, <code>agy</code> CLI, per-repo team install, or ask Antigravity)</summary>
 
 #### Standalone Pure MCP Server (Any Standard MCP Host)
-`agy-fast` is built Antigravity-first (full plugin with `SessionStart` hook, `rules/AGENTS.md`, and auto-updater). Standard third-party MCP hosts can also mount the pure MCP stdio server directly via `npx` (zero host-specific setup):
+`agy-fast` is built Antigravity-first (full plugin with `SessionStart` hook, `rules/AGENTS.md`, and an opt-in updater). Standard third-party MCP hosts can also mount the pure MCP stdio server directly from a local clone of this fork:
 
 ```json
 {
   "mcpServers": {
     "agy-fast": {
-      "command": "npx",
-      "args": ["-y", "agy-fast", "mcp"]
+      "command": "node",
+      "args": ["/path/to/agy-fast/dist/mcp-server.mjs"]
     }
   }
 }
 ```
 
-Optional flags: pass `"--tools", "batch_search,quick_outline,run_checks"` to expose a subset, `"--schema-compat=minimal"` for strict JSON Schema subset hosts, or run `npx -y agy-fast mcp-config --rules` to print host-agnostic routing rules.
+Optional flags: pass `"--tools", "batch_search,quick_outline,run_checks"` to expose a subset, `"--schema-compat=minimal"` for strict JSON Schema subset hosts, or run `node scripts/install.mjs mcp-config --rules` from the clone to print host-agnostic routing rules.
 
 #### Local Clone (Any OS)
 ```bash
-git clone https://github.com/INK-Q/agy-fast.git
+git clone https://github.com/haukist/agy-fast.git
 cd agy-fast
 node scripts/install.mjs install
 ```
@@ -101,12 +94,12 @@ Antigravity automatically discovers plugins placed in `~/.gemini/config/plugins/
 
 ```bash
 # macOS / Linux
-git clone https://github.com/INK-Q/agy-fast.git ~/.gemini/config/plugins/agy-fast
+git clone https://github.com/haukist/agy-fast.git ~/.gemini/config/plugins/agy-fast
 ```
 
 ```powershell
 # Windows (PowerShell)
-git clone https://github.com/INK-Q/agy-fast.git "$env:USERPROFILE\.gemini\config\plugins\agy-fast"
+git clone https://github.com/haukist/agy-fast.git "$env:USERPROFILE\.gemini\config\plugins\agy-fast"
 ```
 
 #### Native Antigravity CLI (`agy`)
@@ -124,7 +117,7 @@ node scripts/install.mjs install --project /path/to/your-repo
 #### Ask Antigravity Directly
 Paste this prompt into Antigravity:
 ```text
-Clone https://github.com/INK-Q/agy-fast.git to ~/.gemini/config/plugins/agy-fast, run `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs doctor`, and enable the agy-fast plugin.
+Clone https://github.com/haukist/agy-fast.git to ~/.gemini/config/plugins/agy-fast, run `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs doctor`, and enable the agy-fast plugin.
 ```
 
 </details>
@@ -160,7 +153,7 @@ Empirical analysis of **55 real Antigravity sessions** (**8,446 LLM turns**, **1
 | **Local Stdio MCP Server** | [`mcp_config.json`](mcp_config.json) → [`dist/mcp-server.mjs`](dist/mcp-server.mjs) | Persistent local process exposing 5 eagerly loaded composite tools (`"eager": true`) under `agy-fast_fast` |
 | **Startup Snapshot Hook** | [`hooks.json`](hooks.json) → [`dist/session-start.mjs`](dist/session-start.mjs) | Runs once on `SessionStart` (`~35–50 ms`, `250 ms` scan circuit-breaker + OS/home-dir skip list), emitting a `≤1.5 KB` workspace snapshot |
 | **Routing & Hygiene Rules** | [`rules/AGENTS.md`](rules/AGENTS.md) | Compact (`~6.5 KB`) routing guide with inlined schemas (supports user-owned `rules/AGENTS.local.md` with `trigger: always_on` frontmatter, preserved across updates) |
-| **Background Auto-Updater** | [`dist/updater.mjs`](dist/updater.mjs) | Detached 4 h release checker with staged MCP smoke verification |
+| **Opt-in Updater** | [`dist/updater.mjs`](dist/updater.mjs) | Disabled by default; release checker with staged MCP smoke test |
 | **Offline Benchmark CLI** | [`dist/benchmark.mjs`](dist/benchmark.mjs) | Local `transcript.jsonl` analyzer and before/after A/B comparator |
 
 ## Real-World Benchmarks
@@ -280,27 +273,28 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 | **Configure auto-update** *(`auto` \| `notify` \| `off`)* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --auto-update notify --interval 24` |
 | **Switch MCP tool loading** *(`eager` \| `lazy`, preserved across updates)* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --tool-loading lazy` |
 | **Direct CLI mode** *(for Swarm workers & non-MCP scripts)* | `node ~/.gemini/config/plugins/agy-fast/dist/mcp-server.mjs --cli <search\|outline\|slice\|edit\|check>` |
-| **Standalone MCP stdio server** *(standard MCP hosts; forwards `--tools`, `--schema-compat=minimal`, `--cli`)* | `npx -y agy-fast mcp` *(or `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs mcp`)* |
-| **Generate MCP config / generic rules** *(`--host mcp-only\|json\|generic\|antigravity`, `--tools`, `--rules`)* | `npx -y agy-fast mcp-config --rules` *(or `node .../scripts/install.mjs mcp-config`)* |
+| **Standalone MCP stdio server** *(standard MCP hosts; forwards `--tools`, `--schema-compat=minimal`, `--cli`)* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs mcp` |
+| **Generate MCP config / generic rules** *(`--host mcp-only\|json\|generic\|antigravity`, `--tools`, `--rules`)* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs mcp-config --rules` |
 | **Uninstall cleanly** | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs uninstall` |
 
 > From a local repository clone, `./install.sh <command>` (macOS/Linux) and `.\install.ps1 <command>` (Windows) accept the same subcommands (`doctor`, `update`, `config`, `uninstall`).
 
-### Zero-Latency Background Auto-Updater
+### Opt-in Background Updater
 
-- **0 ms session startup cost:** Every **4 hours**, `SessionStart` spawns a detached background process (`dist/updater.mjs`) *after* emitting the workspace snapshot.
-- **Verified before swap:** Checks GitHub release tags (`git ls-remote --tags` with GitHub Releases API fallback), clones into an isolated staging directory, runs a **live MCP smoke test**, and atomically replaces runtime files—automatically rejecting broken releases while preserving any user-created `rules/AGENTS.local.md` (add `---\ntrigger: always_on\n---` YAML frontmatter so Antigravity loads it; gitignored for `git clone` installs).
-- **Safe by design:** Standard copied installs and clean direct `git clone` installs auto-update automatically; `--link` dev symlinks and dirty git repos are **never overwritten** (notify-only). A one-time notice appears in the next new session when an update is applied or available.
+- **Off by default:** No background update checks run unless you set the mode to `notify` or `auto`. When enabled, `SessionStart` spawns a detached process (`dist/updater.mjs`) if the check interval (default **4 hours**) has elapsed. It is not a resident timer.
+- **Smoke-tested, not verified:** The updater clones into a staging directory, runs an MCP smoke test, then replaces runtime files one by one (`git-clone` installs use `git checkout`). User-created `rules/AGENTS.local.md` is preserved (add `---\ntrigger: always_on\n---` YAML frontmatter so Antigravity loads it). **There is no checksum or signature check**, and the smoke test executes the downloaded `mcp-server.mjs` with your environment variables before installing it. Enable `auto` only if you trust every commit and tag that can reach the update source.
+- **Update source:** `https://github.com/haukist/agy-fast.git`. The `release` channel follows the highest semver tag; **if the repository has no semver tags, it follows `main` instead**. In that mode, `--check` and `notify` can report an update before any commit has been recorded, even when nothing differs. The first apply of the same version only records the commit; later commits are then applied.
+- **Local work is protected:** In `auto` mode, copied installs and clean `git clone` installs inside the plugins directory update automatically. `--link` symlinks, dirty git repos, and source checkouts are notify-only.
 
 <details>
 <summary>Environment variable overrides &amp; applying updates</summary>
 
 | Environment Variable | Values / Default | Purpose |
 | :--- | :--- | :--- |
-| `AGY_FAST_AUTO_UPDATE` | `auto` *(default)* \| `notify` \| `off` | Overrides saved auto-update mode |
-| `AGY_FAST_UPDATE_INTERVAL_HOURS` | `12` *(default; `1..720`)* | Background check interval in hours |
+| `AGY_FAST_AUTO_UPDATE` | `off` *(default)* \| `notify` \| `auto` | Overrides saved auto-update mode |
+| `AGY_FAST_UPDATE_INTERVAL_HOURS` | `4` *(default; `0.01..720`)* | Background check interval in hours |
 | `AGY_FAST_UPDATE_CHANNEL` | `release` *(default)* \| `main` | Track stable semver release tags or `main` |
-| `AGY_FAST_REPO` | Git URL | Use a custom mirror or fork |
+| `AGY_FAST_REPO` | `https://github.com/<owner>/<repo>` | Overrides the update source; other URL forms also require `AGY_FAST_ALLOW_CUSTOM_REPO=1` |
 | `AGY_FAST_EDITS_FORMAT` | `auto` *(default)* \| `array` \| `string` | Controls `apply_edits.edits` schema (`auto` uses token-saving native arrays on eager-capable CLI ≥1.5.8, Desktop 2.0, IDE, and third-party hosts, and switches to JSON array strings on pre-eager CLI 1.5.0–1.5.7; server always accepts both) |
 | `AGY_FAST_HOST` | e.g. `cli@1.5.14`, `ide@2.7.0`, `desktop@2.34.0` | Overrides auto-detected Antigravity host surface & version |
 | `AGY_FAST_TOOLS` | Comma-separated tool names *(default: all 5)* | Exposes only the specified MCP tool subset (also `--tools <list>`) |
@@ -334,7 +328,7 @@ No — it complements them in a hybrid workflow. Built-in `read_file` is locally
 `agy-fast` supports **Antigravity CLI (`agy`)**, **Antigravity Desktop 2.0**, and **Antigravity IDE** across **macOS, Linux, and Windows**. It requires **Node.js >= 20** with zero runtime dependencies (optional `ripgrep`/`rg` with automatic pure-Node.js fallback).
 
 ### Does `agy-fast` send any code or transcript data to external servers?
-No. All MCP tools, the `SessionStart` snapshot hook, and the transcript benchmark CLI operate 100% locally. The only optional network request is the background update checker checking public GitHub release tags once every 4 hours, which can be switched to `notify` or disabled completely via `config --auto-update off` or `AGY_FAST_AUTO_UPDATE=off`.
+No. All MCP tools, the `SessionStart` snapshot hook, and the transcript benchmark CLI operate 100% locally. The updater is the plugin's only built-in network access. Background checks are off by default; they run only if you enable `notify` or `auto`, and a manual `update` command also contacts the update source. Commands you run through `run_checks` or `verify` can access the network on their own.
 
 ### How do I verify the speedup or uninstall `agy-fast` cleanly?
 Run `node dist/benchmark.mjs analyze --local --split-usage` to benchmark your own local transcripts completely offline. To remove `agy-fast` at any time, run `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs uninstall`.
@@ -349,22 +343,6 @@ npm test            # Run unit, MCP protocol, hook, benchmark, and installer tes
 npm run bench:stress # Run 12-scenario end-to-end stress & performance benchmark
 npm run validate    # Run `agy plugin validate --strict .`
 ```
-
-## MCP Directory
-
-<a href="https://glama.ai/mcp/servers/INK-Q/agy-fast">
-  <img width="380" src="https://glama.ai/mcp/servers/INK-Q/agy-fast/badge" alt="agy-fast MCP server on Glama" />
-</a>
-
-## Star History
-
-<a href="https://www.star-history.com/#INK-Q/agy-fast&Date">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=INK-Q/agy-fast&type=Date&theme=dark" />
-    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=INK-Q/agy-fast&type=Date" />
-    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=INK-Q/agy-fast&type=Date" />
-  </picture>
-</a>
 
 ## License
 

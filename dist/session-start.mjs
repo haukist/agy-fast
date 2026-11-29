@@ -1578,7 +1578,7 @@ import { spawn as spawn2 } from "node:child_process";
 import { promises as fs2 } from "node:fs";
 import os3 from "node:os";
 import path4 from "node:path";
-var DEFAULT_REPO_URL = "https://github.com/INK-Q/agy-fast.git";
+var DEFAULT_REPO_URL = "https://github.com/haukist/agy-fast.git";
 var DEFAULT_AUTO_UPDATE_MODE = "off";
 var DEFAULT_CHECK_INTERVAL_HOURS = 4;
 var LOCK_STALE_MS = 10 * 60 * 1e3;
