@@ -889,23 +889,28 @@ type RaceResult<T> =
   | { ok: false; timedOut: true }
   | { ok: false; timedOut: false; errorCode?: string };
 
+function extractErrnoCode(err: unknown): string | undefined {
+  return err &&
+    typeof err === "object" &&
+    "code" in err &&
+    typeof (err as { code?: unknown }).code === "string"
+    ? (err as { code: string }).code
+    : undefined;
+}
+
 async function raceWithDeadline<T>(
   promise: Promise<T>,
   deadlineMs: number,
 ): Promise<RaceResult<T>> {
-  if (!Number.isFinite(deadlineMs)) {
+  if (deadlineMs === Number.POSITIVE_INFINITY) {
     try {
       return { ok: true, value: await promise };
     } catch (err) {
-      return {
-        ok: false,
-        timedOut: false,
-        errorCode: (err as NodeJS.ErrnoException)?.code,
-      };
+      return { ok: false, timedOut: false, errorCode: extractErrnoCode(err) };
     }
   }
   const remaining = deadlineMs - performance.now();
-  if (remaining <= 0) {
+  if (!(remaining > 0)) {
     void promise.catch(() => {});
     return { ok: false, timedOut: true };
   }
@@ -921,14 +926,7 @@ async function raceWithDeadline<T>(
     }
     return { ok: true, value: res };
   } catch (err) {
-    const errorCode =
-      err &&
-      typeof err === "object" &&
-      "code" in err &&
-      typeof (err as { code?: unknown }).code === "string"
-        ? (err as { code: string }).code
-        : undefined;
-    return { ok: false, timedOut: false, errorCode };
+    return { ok: false, timedOut: false, errorCode: extractErrnoCode(err) };
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }
@@ -1046,6 +1044,8 @@ function formatNestedRulesSummary(rulePaths: string[]): string | null {
 }
 
 const SNAPSHOT_IGNORE_MAX_BYTES = 64 * 1024;
+// package.json / pom.xml can legitimately be larger in monorepos/enterprise builds
+const SNAPSHOT_MANIFEST_MAX_BYTES = 256 * 1024;
 const MAX_WORKSPACE_ANCHOR_BYTES = 120;
 
 async function readBoundedTextFile(
@@ -1516,7 +1516,7 @@ async function detectManifestsInDir(
         const raw = await readBoundedTextFile(
           path.join(dirPath, "package.json"),
           deadlineMs,
-          256 * 1024,
+          SNAPSHOT_MANIFEST_MAX_BYTES,
         );
         if (!raw) return;
         const pkg = JSON.parse(raw) as {
@@ -1603,7 +1603,7 @@ async function detectManifestsInDir(
         const raw = await readBoundedTextFile(
           path.join(dirPath, "pom.xml"),
           deadlineMs,
-          256 * 1024,
+          SNAPSHOT_MANIFEST_MAX_BYTES,
         );
         if (!raw) return;
         const stripped = raw.replace(/<parent>[\s\S]*?<\/parent>/i, "");

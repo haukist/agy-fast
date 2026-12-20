@@ -1841,6 +1841,8 @@ export function parseDirectMultilineCommand(
 }
 
 const DIRECT_INLINE_PYTHON_BIN_RE = /^(?:python(?:\d+(?:\.\d+)?)?|py)$/;
+// Must contain ONLY flags that consume the next argv token (no boolean flags,
+// which would swallow a following -c/-e and disable direct spawn).
 const PYTHON_VALUE_FLAGS = new Set(["-W", "-X", "--check-hash-based-pycs"]);
 const NODE_VALUE_FLAGS = new Set([
   "-r",
@@ -1906,6 +1908,8 @@ export function parseDirectWindowsInlineScriptCommand(
   const base = path.win32.basename(parsed.bin).toLowerCase().replace(/\.exe$/, "");
   const { args, argHadSingleQuote } = parsed;
   if (DIRECT_INLINE_PYTHON_BIN_RE.test(base)) {
+    // Only match -c inside the interpreter option region; stop at --, stdin (-),
+    // positional scripts, or -m modules so their own -c flags stay on the shell path.
     for (let i = 0; i < args.length; i++) {
       const arg = args[i]!;
       if (arg === "--" || arg === "-" || !arg.startsWith("-")) return null;

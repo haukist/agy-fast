@@ -1964,20 +1964,19 @@ function shouldSkipSnapshotEntry(name, isDir, isSymlink, isHomeRoot) {
   return false;
 }
 var TIMEOUT_SENTINEL = Symbol("snapshot-timeout");
+function extractErrnoCode(err) {
+  return err && typeof err === "object" && "code" in err && typeof err.code === "string" ? err.code : void 0;
+}
 async function raceWithDeadline(promise, deadlineMs) {
-  if (!Number.isFinite(deadlineMs)) {
+  if (deadlineMs === Number.POSITIVE_INFINITY) {
     try {
       return { ok: true, value: await promise };
     } catch (err) {
-      return {
-        ok: false,
-        timedOut: false,
-        errorCode: err?.code
-      };
+      return { ok: false, timedOut: false, errorCode: extractErrnoCode(err) };
     }
   }
   const remaining = deadlineMs - performance.now();
-  if (remaining <= 0) {
+  if (!(remaining > 0)) {
     void promise.catch(() => {
     });
     return { ok: false, timedOut: true };
@@ -1995,8 +1994,7 @@ async function raceWithDeadline(promise, deadlineMs) {
     }
     return { ok: true, value: res };
   } catch (err) {
-    const errorCode = err && typeof err === "object" && "code" in err && typeof err.code === "string" ? err.code : void 0;
-    return { ok: false, timedOut: false, errorCode };
+    return { ok: false, timedOut: false, errorCode: extractErrnoCode(err) };
   } finally {
     if (timer !== void 0) clearTimeout(timer);
   }
@@ -2078,6 +2076,7 @@ function formatNestedRulesSummary(rulePaths) {
   return Buffer.byteLength(finalLine, "utf8") <= MAX_NESTED_RULE_ANCHOR_CHARS ? finalLine : sliceUtf8Bytes(finalLine, MAX_NESTED_RULE_ANCHOR_CHARS);
 }
 var SNAPSHOT_IGNORE_MAX_BYTES = 64 * 1024;
+var SNAPSHOT_MANIFEST_MAX_BYTES = 256 * 1024;
 var MAX_WORKSPACE_ANCHOR_BYTES = 120;
 async function readBoundedTextFile(absPath, deadlineMs, maxBytes = SNAPSHOT_IGNORE_MAX_BYTES) {
   if (performance.now() >= deadlineMs) return null;
@@ -2407,7 +2406,7 @@ async function detectManifestsInDir(dirPath, prefix, knownFiles, deadlineMs = Nu
         const raw = await readBoundedTextFile(
           path3.join(dirPath, "package.json"),
           deadlineMs,
-          256 * 1024
+          SNAPSHOT_MANIFEST_MAX_BYTES
         );
         if (!raw) return;
         const pkg = JSON.parse(raw);
@@ -2466,7 +2465,7 @@ async function detectManifestsInDir(dirPath, prefix, knownFiles, deadlineMs = Nu
         const raw = await readBoundedTextFile(
           path3.join(dirPath, "pom.xml"),
           deadlineMs,
-          256 * 1024
+          SNAPSHOT_MANIFEST_MAX_BYTES
         );
         if (!raw) return;
         const stripped = raw.replace(/<parent>[\s\S]*?<\/parent>/i, "");
