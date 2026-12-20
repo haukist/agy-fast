@@ -922,21 +922,33 @@ function resolveEffectiveConfig(cfg = {}, env = process.env) {
   const savedSpill = parseSpillConfigValue(cfg.spill);
   const savedSwarmRules = parseSwarmRulesConfigValue(cfg.swarmRules);
 
-  const envAutoUpdate = parseAutoUpdateMode(env.AGY_FAST_AUTO_UPDATE);
-  const envInterval = parseIntervalHours(env.AGY_FAST_UPDATE_INTERVAL_HOURS, {
+  const rawEnvAutoUpdate = getEnvValueCaseAware(env, "AGY_FAST_AUTO_UPDATE");
+  const rawEnvInterval = getEnvValueCaseAware(env, "AGY_FAST_UPDATE_INTERVAL_HOURS");
+  const rawEnvChannel = getEnvValueCaseAware(env, "AGY_FAST_UPDATE_CHANNEL");
+  const rawEnvRepo = getEnvValueCaseAware(env, "AGY_FAST_REPO");
+  const rawEnvEditsFormat = getEnvValueCaseAware(env, "AGY_FAST_EDITS_FORMAT");
+  const rawEnvToolLoading = getEnvValueCaseAware(env, "AGY_FAST_TOOL_LOADING");
+  const rawEnvToolProfile = getEnvValueCaseAware(env, "AGY_FAST_PROFILE");
+  const rawEnvRulesProfile = getEnvValueCaseAware(env, "AGY_FAST_RULES_PROFILE");
+  const rawEnvNodePath = getEnvValueCaseAware(env, "AGY_FAST_NODE_PATH");
+  const rawEnvSpillVal = getEnvValueCaseAware(env, "AGY_FAST_SPILL");
+  const rawEnvSwarmRulesVal = getEnvValueCaseAware(env, "AGY_FAST_SWARM_RULES");
+
+  const envAutoUpdate = parseAutoUpdateMode(rawEnvAutoUpdate);
+  const envInterval = parseIntervalHours(rawEnvInterval, {
     allowString: true,
   });
-  const envChannel = parseUpdateChannel(env.AGY_FAST_UPDATE_CHANNEL);
-  const envRepoUrl = parseRepoUrlValue(env.AGY_FAST_REPO);
-  const envEditsFormat = parseEditsFormat(env.AGY_FAST_EDITS_FORMAT);
-  const envToolLoading = parseToolLoadingValue(env.AGY_FAST_TOOL_LOADING);
-  const envToolProfile = parseToolProfileValue(env.AGY_FAST_PROFILE);
-  const envRulesProfile = parseRulesProfileValue(env.AGY_FAST_RULES_PROFILE);
-  const envNodePath = parseNodePathValue(env.AGY_FAST_NODE_PATH, env);
-  const rawEnvSpill = typeof env.AGY_FAST_SPILL === "string" ? env.AGY_FAST_SPILL.trim() : "";
+  const envChannel = parseUpdateChannel(rawEnvChannel);
+  const envRepoUrl = parseRepoUrlValue(rawEnvRepo);
+  const envEditsFormat = parseEditsFormat(rawEnvEditsFormat);
+  const envToolLoading = parseToolLoadingValue(rawEnvToolLoading);
+  const envToolProfile = parseToolProfileValue(rawEnvToolProfile);
+  const envRulesProfile = parseRulesProfileValue(rawEnvRulesProfile);
+  const envNodePath = parseNodePathValue(rawEnvNodePath, env);
+  const rawEnvSpill = typeof rawEnvSpillVal === "string" ? rawEnvSpillVal.trim() : "";
   const envSpill = rawEnvSpill ? !SPILL_DISABLED_VALUES.has(rawEnvSpill.toLowerCase()) : null;
   const rawEnvSwarmRules =
-    typeof env.AGY_FAST_SWARM_RULES === "string" ? env.AGY_FAST_SWARM_RULES.trim() : "";
+    typeof rawEnvSwarmRulesVal === "string" ? rawEnvSwarmRulesVal.trim() : "";
   const envSwarmRules = rawEnvSwarmRules ? parseSwarmRulesFlagValue(rawEnvSwarmRules) : null;
 
   const saved = {
@@ -982,16 +994,16 @@ function resolveEffectiveConfig(cfg = {}, env = process.env) {
   if (envSwarmRules !== null) envOverrides.swarmRules = "AGY_FAST_SWARM_RULES";
 
   const invalidEnvOverrides = {};
-  if (typeof env.AGY_FAST_REPO === "string" && env.AGY_FAST_REPO.trim() && !envRepoUrl) {
+  if (typeof rawEnvRepo === "string" && rawEnvRepo.trim() && !envRepoUrl) {
     invalidEnvOverrides.repoUrl = {
       envVar: "AGY_FAST_REPO",
-      value: env.AGY_FAST_REPO.trim(),
+      value: rawEnvRepo.trim(),
     };
   }
-  if (typeof env.AGY_FAST_NODE_PATH === "string" && env.AGY_FAST_NODE_PATH.trim() && !envNodePath) {
+  if (typeof rawEnvNodePath === "string" && rawEnvNodePath.trim() && !envNodePath) {
     invalidEnvOverrides.nodePath = {
       envVar: "AGY_FAST_NODE_PATH",
-      value: env.AGY_FAST_NODE_PATH.trim(),
+      value: rawEnvNodePath.trim(),
     };
   }
 
@@ -2036,7 +2048,9 @@ function probeWindowsPowerShellExecutionPolicy({
   env = process.env,
   platform = process.platform,
 } = {}) {
-  const override = String(env.AGY_FAST_BIN_SHIM_PS1 || "").trim().toLowerCase();
+  const override = String(getEnvValueCaseAware(env, "AGY_FAST_BIN_SHIM_PS1", platform) || "")
+    .trim()
+    .toLowerCase();
   if (override === "1" || override === "true" || override === "on") {
     return { allowed: true, policy: "env-override", source: "env" };
   }
@@ -3050,9 +3064,10 @@ async function resolveEffectiveToolLoading(explicitOverride = "") {
 async function resolveEffectiveNodePath(explicitOverride = "", env = process.env) {
   const explicit = parseNodePathValue(explicitOverride, env);
   if (explicit) return explicit;
-  const fromEnv = parseNodePathValue(env.AGY_FAST_NODE_PATH || "", env);
+  const fromEnv = parseNodePathValue(getEnvValueCaseAware(env, "AGY_FAST_NODE_PATH") || "", env);
   if (fromEnv) return fromEnv;
-  const customCache = typeof env.AGY_FAST_CACHE_DIR === "string" ? env.AGY_FAST_CACHE_DIR.trim() : "";
+  const rawCustomCache = getEnvValueCaseAware(env, "AGY_FAST_CACHE_DIR");
+  const customCache = typeof rawCustomCache === "string" ? rawCustomCache.trim() : "";
   const cfgPath = path.join(customCache ? path.resolve(customCache) : getUpdaterCacheDir(), "config.json");
   const cfg = (await readJsonSafe(cfgPath)) || {};
   return parseNodePathValue(cfg.nodePath, env) || "auto";

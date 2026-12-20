@@ -4590,6 +4590,18 @@ describe("run_checks", () => {
     assert.equal(parseDirectWindowsInlineScriptCommand('node "%PATH%" -e \'console.log(1)\''), null);
     assert.equal(parseDirectWindowsInlineScriptCommand('python -c "print(1)"'), null);
     assert.equal(parseDirectWindowsInlineScriptCommand("python script.py 'arg'"), null);
+    assert.equal(parseDirectWindowsInlineScriptCommand("python script.py -c 'foo'"), null);
+    assert.equal(parseDirectWindowsInlineScriptCommand("python -m pytest -c 'foo'"), null);
+    assert.equal(parseDirectWindowsInlineScriptCommand("node script.js -e 'foo'"), null);
+    assert.equal(parseDirectWindowsInlineScriptCommand("node -r './hook.js' script.js -e 'foo'"), null);
+    assert.deepEqual(
+      parseDirectWindowsInlineScriptCommand("python -W ignore -c 'print(1)'"),
+      { bin: "python", args: ["-W", "ignore", "-c", "print(1)"] },
+    );
+    assert.deepEqual(
+      parseDirectWindowsInlineScriptCommand("node -r './hook.js' -e 'console.log(1)'"),
+      { bin: "node", args: ["-r", "./hook.js", "-e", "console.log(1)"] },
+    );
 
     const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-inline-sq-"));
     try {

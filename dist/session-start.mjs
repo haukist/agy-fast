@@ -1965,6 +1965,17 @@ function shouldSkipSnapshotEntry(name, isDir, isSymlink, isHomeRoot) {
 }
 var TIMEOUT_SENTINEL = Symbol("snapshot-timeout");
 async function raceWithDeadline(promise, deadlineMs) {
+  if (!Number.isFinite(deadlineMs)) {
+    try {
+      return { ok: true, value: await promise };
+    } catch (err) {
+      return {
+        ok: false,
+        timedOut: false,
+        errorCode: err?.code
+      };
+    }
+  }
   const remaining = deadlineMs - performance.now();
   if (remaining <= 0) {
     void promise.catch(() => {
@@ -2393,7 +2404,12 @@ async function detectManifestsInDir(dirPath, prefix, knownFiles, deadlineMs = Nu
     (async () => {
       if (!hasFile("package.json")) return;
       try {
-        const raw = await fs3.readFile(path3.join(dirPath, "package.json"), "utf8");
+        const raw = await readBoundedTextFile(
+          path3.join(dirPath, "package.json"),
+          deadlineMs,
+          256 * 1024
+        );
+        if (!raw) return;
         const pkg = JSON.parse(raw);
         const pkgName = typeof pkg.name === "string" ? pkg.name.trim() : "";
         const allScriptNames = pkg.scripts && typeof pkg.scripts === "object" && !Array.isArray(pkg.scripts) ? Object.keys(pkg.scripts) : [];
@@ -2421,7 +2437,12 @@ async function detectManifestsInDir(dirPath, prefix, knownFiles, deadlineMs = Nu
       for (const name of ["Makefile", "makefile"]) {
         if (!hasFile(name)) continue;
         try {
-          const raw = await fs3.readFile(path3.join(dirPath, name), "utf8");
+          const raw = await readBoundedTextFile(
+            path3.join(dirPath, name),
+            deadlineMs,
+            SNAPSHOT_IGNORE_MAX_BYTES
+          );
+          if (!raw) continue;
           const targets = [];
           for (const line of raw.split(/\r?\n/)) {
             const m = /^([A-Za-z0-9_.-]+)\s*:(?!=)/.exec(line);
@@ -2442,7 +2463,12 @@ async function detectManifestsInDir(dirPath, prefix, knownFiles, deadlineMs = Nu
     (async () => {
       if (!hasFile("pom.xml")) return;
       try {
-        const raw = await fs3.readFile(path3.join(dirPath, "pom.xml"), "utf8");
+        const raw = await readBoundedTextFile(
+          path3.join(dirPath, "pom.xml"),
+          deadlineMs,
+          256 * 1024
+        );
+        if (!raw) return;
         const stripped = raw.replace(/<parent>[\s\S]*?<\/parent>/i, "");
         const m = /<artifactId>\s*([^<\s]+)\s*<\/artifactId>/i.exec(stripped);
         hints.push(
@@ -2467,7 +2493,12 @@ async function detectManifestsInDir(dirPath, prefix, knownFiles, deadlineMs = Nu
     (async () => {
       if (!hasFile("pyproject.toml")) return;
       try {
-        const raw = await fs3.readFile(path3.join(dirPath, "pyproject.toml"), "utf8");
+        const raw = await readBoundedTextFile(
+          path3.join(dirPath, "pyproject.toml"),
+          deadlineMs,
+          SNAPSHOT_IGNORE_MAX_BYTES
+        );
+        if (!raw) return;
         const tools = ["pytest", "ruff", "mypy", "poetry", "uv"].filter(
           (tool) => new RegExp(`^\\s*\\[{1,2}tool\\.${tool}(?:\\s*\\]|\\.)`, "m").test(raw)
         );
@@ -2484,7 +2515,12 @@ async function detectManifestsInDir(dirPath, prefix, knownFiles, deadlineMs = Nu
     (async () => {
       if (!hasFile("Cargo.toml")) return;
       try {
-        const raw = await fs3.readFile(path3.join(dirPath, "Cargo.toml"), "utf8");
+        const raw = await readBoundedTextFile(
+          path3.join(dirPath, "Cargo.toml"),
+          deadlineMs,
+          SNAPSHOT_IGNORE_MAX_BYTES
+        );
+        if (!raw) return;
         const isWorkspace = /^\s*\[workspace\]/m.test(raw);
         hints.push(
           isWorkspace ? `${prefix}Cargo.toml (workspace)` : `${prefix}Cargo.toml`
@@ -2496,7 +2532,12 @@ async function detectManifestsInDir(dirPath, prefix, knownFiles, deadlineMs = Nu
     (async () => {
       if (!hasFile("go.mod")) return;
       try {
-        const raw = await fs3.readFile(path3.join(dirPath, "go.mod"), "utf8");
+        const raw = await readBoundedTextFile(
+          path3.join(dirPath, "go.mod"),
+          deadlineMs,
+          SNAPSHOT_IGNORE_MAX_BYTES
+        );
+        if (!raw) return;
         const m = /^module\s+(\S+)/m.exec(raw);
         hints.push(m?.[1] ? `${prefix}go.mod (${m[1]})` : `${prefix}go.mod`);
       } catch {
@@ -2702,7 +2743,7 @@ async function getProjectAndEnvSummary(workspaceDir, topRes, rootManifestPromise
             subDirRead.value.filter((e) => !e.isDirectory()).map((e) => e.name)
           );
           const res = await raceWithDeadline(
-            detectManifestsInDir(subDirPath, `${d.name}/`, subKnownFiles),
+            detectManifestsInDir(subDirPath, `${d.name}/`, subKnownFiles, deadlineMs),
             deadlineMs
           );
           const subMeta = res.ok ? res.value.meta : {};

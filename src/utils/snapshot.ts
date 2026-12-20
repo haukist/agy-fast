@@ -893,6 +893,17 @@ async function raceWithDeadline<T>(
   promise: Promise<T>,
   deadlineMs: number,
 ): Promise<RaceResult<T>> {
+  if (!Number.isFinite(deadlineMs)) {
+    try {
+      return { ok: true, value: await promise };
+    } catch (err) {
+      return {
+        ok: false,
+        timedOut: false,
+        errorCode: (err as NodeJS.ErrnoException)?.code,
+      };
+    }
+  }
   const remaining = deadlineMs - performance.now();
   if (remaining <= 0) {
     void promise.catch(() => {});
@@ -1502,7 +1513,12 @@ async function detectManifestsInDir(
     (async () => {
       if (!hasFile("package.json")) return;
       try {
-        const raw = await fs.readFile(path.join(dirPath, "package.json"), "utf8");
+        const raw = await readBoundedTextFile(
+          path.join(dirPath, "package.json"),
+          deadlineMs,
+          256 * 1024,
+        );
+        if (!raw) return;
         const pkg = JSON.parse(raw) as {
           name?: unknown;
           type?: unknown;
@@ -1554,7 +1570,12 @@ async function detectManifestsInDir(
       for (const name of ["Makefile", "makefile"]) {
         if (!hasFile(name)) continue;
         try {
-          const raw = await fs.readFile(path.join(dirPath, name), "utf8");
+          const raw = await readBoundedTextFile(
+            path.join(dirPath, name),
+            deadlineMs,
+            SNAPSHOT_IGNORE_MAX_BYTES,
+          );
+          if (!raw) continue;
           const targets: string[] = [];
           for (const line of raw.split(/\r?\n/)) {
             const m = /^([A-Za-z0-9_.-]+)\s*:(?!=)/.exec(line);
@@ -1579,7 +1600,12 @@ async function detectManifestsInDir(
     (async () => {
       if (!hasFile("pom.xml")) return;
       try {
-        const raw = await fs.readFile(path.join(dirPath, "pom.xml"), "utf8");
+        const raw = await readBoundedTextFile(
+          path.join(dirPath, "pom.xml"),
+          deadlineMs,
+          256 * 1024,
+        );
+        if (!raw) return;
         const stripped = raw.replace(/<parent>[\s\S]*?<\/parent>/i, "");
         const m = /<artifactId>\s*([^<\s]+)\s*<\/artifactId>/i.exec(stripped);
         hints.push(
@@ -1608,7 +1634,12 @@ async function detectManifestsInDir(
     (async () => {
       if (!hasFile("pyproject.toml")) return;
       try {
-        const raw = await fs.readFile(path.join(dirPath, "pyproject.toml"), "utf8");
+        const raw = await readBoundedTextFile(
+          path.join(dirPath, "pyproject.toml"),
+          deadlineMs,
+          SNAPSHOT_IGNORE_MAX_BYTES,
+        );
+        if (!raw) return;
         const tools = (["pytest", "ruff", "mypy", "poetry", "uv"] as const).filter((tool) =>
           new RegExp(`^\\s*\\[{1,2}tool\\.${tool}(?:\\s*\\]|\\.)`, "m").test(raw),
         );
@@ -1633,7 +1664,12 @@ async function detectManifestsInDir(
     (async () => {
       if (!hasFile("Cargo.toml")) return;
       try {
-        const raw = await fs.readFile(path.join(dirPath, "Cargo.toml"), "utf8");
+        const raw = await readBoundedTextFile(
+          path.join(dirPath, "Cargo.toml"),
+          deadlineMs,
+          SNAPSHOT_IGNORE_MAX_BYTES,
+        );
+        if (!raw) return;
         const isWorkspace = /^\s*\[workspace\]/m.test(raw);
         hints.push(
           isWorkspace ? `${prefix}Cargo.toml (workspace)` : `${prefix}Cargo.toml`,
@@ -1647,7 +1683,12 @@ async function detectManifestsInDir(
     (async () => {
       if (!hasFile("go.mod")) return;
       try {
-        const raw = await fs.readFile(path.join(dirPath, "go.mod"), "utf8");
+        const raw = await readBoundedTextFile(
+          path.join(dirPath, "go.mod"),
+          deadlineMs,
+          SNAPSHOT_IGNORE_MAX_BYTES,
+        );
+        if (!raw) return;
         const m = /^module\s+(\S+)/m.exec(raw);
         hints.push(m?.[1] ? `${prefix}go.mod (${m[1]})` : `${prefix}go.mod`);
       } catch {
@@ -1916,7 +1957,7 @@ async function getProjectAndEnvSummary(
             subDirRead.value.filter((e) => !e.isDirectory()).map((e) => e.name),
           );
           const res = await raceWithDeadline(
-            detectManifestsInDir(subDirPath, `${d.name}/`, subKnownFiles),
+            detectManifestsInDir(subDirPath, `${d.name}/`, subKnownFiles, deadlineMs),
             deadlineMs,
           );
           const subMeta = res.ok ? res.value.meta : {};

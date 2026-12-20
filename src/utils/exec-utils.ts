@@ -1841,6 +1841,46 @@ export function parseDirectMultilineCommand(
 }
 
 const DIRECT_INLINE_PYTHON_BIN_RE = /^(?:python(?:\d+(?:\.\d+)?)?|py)$/;
+const PYTHON_VALUE_FLAGS = new Set(["-W", "-X", "--check-hash-based-pycs"]);
+const NODE_VALUE_FLAGS = new Set([
+  "-r",
+  "--require",
+  "--import",
+  "--loader",
+  "--experimental-loader",
+  "--conditions",
+  "-C",
+  "--input-type",
+  "--env-file",
+  "--env-file-if-exists",
+  "--watch-path",
+  "--title",
+  "--max-http-header-size",
+  "--heapsnapshot-signal",
+  "--diagnostic-dir",
+  "--redirect-warnings",
+  "--report-directory",
+  "--report-filename",
+  "--report-signal",
+  "--trace-event-categories",
+  "--trace-event-file-pattern",
+  "--cpu-prof-dir",
+  "--cpu-prof-interval",
+  "--cpu-prof-name",
+  "--heap-prof-dir",
+  "--heap-prof-interval",
+  "--heap-prof-name",
+  "--openssl-config",
+  "--icu-data-dir",
+  "--use-largepages",
+  "--v8-pool-size",
+  "--test-name-pattern",
+  "--test-reporter",
+  "--test-reporter-destination",
+  "--test-concurrency",
+  "--test-shard",
+  "--test-timeout",
+]);
 
 /**
  * Parses standalone single-line single-quoted inline script invocations
@@ -1868,7 +1908,8 @@ export function parseDirectWindowsInlineScriptCommand(
   if (DIRECT_INLINE_PYTHON_BIN_RE.test(base)) {
     for (let i = 0; i < args.length; i++) {
       const arg = args[i]!;
-      if (arg === "--") break;
+      if (arg === "--" || arg === "-" || !arg.startsWith("-")) return null;
+      if (arg === "-m" || arg.startsWith("-m")) return null;
       if (arg === "-c") {
         return i + 1 < args.length && argHadSingleQuote[i + 1]
           ? { bin: parsed.bin, args }
@@ -1877,6 +1918,10 @@ export function parseDirectWindowsInlineScriptCommand(
       if (arg.startsWith("-c") && arg.length > 2) {
         return argHadSingleQuote[i] ? { bin: parsed.bin, args } : null;
       }
+      if (PYTHON_VALUE_FLAGS.has(arg)) {
+        i++;
+        continue;
+      }
     }
     return null;
   }
@@ -1884,7 +1929,7 @@ export function parseDirectWindowsInlineScriptCommand(
   if (base === "node") {
     for (let i = 0; i < args.length; i++) {
       const arg = args[i]!;
-      if (arg === "--") break;
+      if (arg === "--" || arg === "-" || !arg.startsWith("-")) return null;
       if (arg === "-e" || arg === "--eval" || arg === "-p" || arg === "--print") {
         return i + 1 < args.length && argHadSingleQuote[i + 1]
           ? { bin: parsed.bin, args }
@@ -1892,6 +1937,10 @@ export function parseDirectWindowsInlineScriptCommand(
       }
       if (/^--(?:eval|print)=/.test(arg)) {
         return argHadSingleQuote[i] ? { bin: parsed.bin, args } : null;
+      }
+      if (NODE_VALUE_FLAGS.has(arg)) {
+        i++;
+        continue;
       }
     }
   }
