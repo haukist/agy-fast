@@ -22105,9 +22105,10 @@ async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3, options = 
   const cwdTargets = [{ path: baseCwd, label: "cwd" }];
   for (let i = 0; i < rawCommands.length; i++) {
     const raw = rawCommands[i];
-    if (isPlainObject(raw) && typeof raw.cwd === "string" && raw.cwd.trim()) {
+    const spec = decodedSpecs[i] ?? (isPlainObject(raw) ? raw : null);
+    if (spec && typeof spec.cwd === "string" && spec.cwd.trim()) {
       cwdTargets.push({
-        path: resolvePath(raw.cwd.trim(), baseCwd),
+        path: resolvePath(spec.cwd.trim(), baseCwd),
         label: `commands[${i}].cwd`
       });
     }

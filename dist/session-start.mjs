@@ -2027,8 +2027,9 @@ var NESTED_RULE_FILE_PRIORITY = /* @__PURE__ */ new Map([
   ["gemini.md", 2]
 ]);
 function formatNestedRulesSummary(rulePaths) {
-  if (rulePaths.length === 0) return null;
-  const sorted = [...new Set(rulePaths)].sort((a, b) => {
+  const sanitized = rulePaths.map((p) => sanitizeSnapshotControlText(p)).filter(Boolean);
+  if (sanitized.length === 0) return null;
+  const sorted = [...new Set(sanitized)].sort((a, b) => {
     const aBase = (a.split("/").pop() ?? a).toLowerCase();
     const bBase = (b.split("/").pop() ?? b).toLowerCase();
     const aPrio = NESTED_RULE_FILE_PRIORITY.get(aBase) ?? 9;
@@ -2040,8 +2041,7 @@ function formatNestedRulesSummary(rulePaths) {
   const shown = [];
   let line = prefix;
   for (let i = 0; i < Math.min(sorted.length, MAX_NESTED_RULE_ITEMS); i++) {
-    const item = sanitizeSnapshotControlText(sorted[i]);
-    if (!item) continue;
+    const item = sorted[i];
     const sep = shown.length > 0 ? ", " : "";
     const remainingAfter = sorted.length - (i + 1);
     const moreReserve = remainingAfter > 0 ? ` (+${remainingAfter} more)` : "";

@@ -188,7 +188,7 @@ describe("workspace boundary and security hardening", () => {
       assert.match(disabledVerify.text, /'verify' shell execution is disabled/i);
       assert.match(await fs.readFile(path.join(workspace, "inside.ts"), "utf8"), /return 1;/);
 
-      // 4. run_checks blocks outside cwd / command.cwd
+      // 4. run_checks blocks outside cwd / command.cwd (including stringified JSON command specs)
       const badCheck = await runChecks(
         { cwd: workspace, commands: [{ name: "ext", command: "echo hi", cwd: "../outside" }] },
         5_000,
@@ -196,6 +196,17 @@ describe("workspace boundary and security hardening", () => {
       );
       assert.equal(badCheck.isError, true);
       assert.match(badCheck.text, /outside allowed workspace boundary/i);
+
+      const badStringifiedCheck = await runChecks(
+        {
+          cwd: workspace,
+          commands: [JSON.stringify({ name: "str-ext", command: "echo hi", cwd: "../outside" })],
+        },
+        5_000,
+        { allowedRoots: [workspace] },
+      );
+      assert.equal(badStringifiedCheck.isError, true);
+      assert.match(badStringifiedCheck.text, /outside allowed workspace boundary/i);
 
       // 5. Directory junction/symlink escape
       const dirLink = path.join(workspace, "link-outside-dir");
