@@ -30,6 +30,7 @@ import {
   type TextFileEncoding,
   type WalkDirEntry,
 } from "../utils/fs-utils.js";
+import type { GitignoreRule } from "../utils/gitignore.js";
 import {
   computeWaterFillBudgets,
   DEFAULT_INLINE_MAX_BYTES,
@@ -41,7 +42,12 @@ import {
   enforceBoundary,
   type BoundaryRuntimeOptions,
 } from "../utils/path-boundary.js";
+import { formatDidYouMeanSuffix, isEnoentError } from "../utils/path-suggest.js";
 import { reserveSpill } from "../utils/spill.js";
+import {
+  getWorkspaceFileIndexGeneration,
+  storeWorkspaceFileIndex,
+} from "../utils/workspace-cache.js";
 import {
   buildEnclosingSection,
   buildSymbolRegexPattern,
@@ -56,6 +62,7 @@ export interface SearchQuery {
   type: SearchQueryType;
   pattern: string;
   path?: string;
+  cwd?: string;
   glob?: string;
   fileType?: string;
   multiline?: boolean;
@@ -93,6 +100,7 @@ interface QueryBudgetContext {
   walkTimeoutMs: number;
   walkMaxDirs: number;
   dirCache?: Map<string, Promise<WalkDirEntry[] | null>>;
+  ignoreCache?: Map<string, Promise<GitignoreRule[]>>;
 }
 
 function getRemainingMs(deadline: number): number {
@@ -666,8 +674,8 @@ const FILE_TYPE_GLOBS: Record<string, string[]> = {
   shell: ["*.sh", "*.bash", "*.zsh"],
 };
 
-function resolveFileTypeGlobs(fileType?: string): string[] | null {
-  if (fileType === undefined) return null;
+function resolveFileTypeGlobs(fileType?: string | null): string[] | null {
+  if (fileType === undefined || fileType === null) return null;
   if (typeof fileType !== "string") throw new Error("fileType must be a string");
   const key = fileType.trim().toLowerCase().replace(/^\./, "");
   if (!key) return null;
@@ -1739,14 +1747,26 @@ async function runTextOrRegexWithNode(
     if (walkRemainingMs <= 0) {
       return { files: [], totalMatches: 0, truncated: true, budgetExceeded: true };
     }
+    // For a scoped search rg still evaluates slash-containing globs relative to cwd.
+    const rootRel = toPosixPath(path.relative(baseCwd, searchRoot));
+    const useFastPrefix = Boolean(
+      rootRel === "" || (!rootRel.startsWith("..") && !path.isAbsolute(rootRel)),
+    );
+    const globPrefix = useFastPrefix && rootRel && rawGlob?.includes("/") ? rootRel + "/" : "";
     const walked = await walkFiles(searchRoot, {
       maxFiles: 8000,
       includeHidden,
       ignoreDirs,
-      fileFilter: (relPosix) => globMatchesFile(relPosix, false),
+      fileFilter: (relPosix) => globMatchesFile(globPrefix + relPosix, false),
+      // rg --glob whitelists matching files, but still prunes ignored directories.
+      fileFilterOverridesIgnore: Boolean(positiveGlob),
+      requireGitForGitignore: true,
       timeoutMs: walkRemainingMs,
       maxDirs: budget.walkMaxDirs,
       dirCache: budget.dirCache,
+      respectGitignore: true,
+      ignoreCache: budget.ignoreCache,
+      ignoreBoundaryRoot: baseCwd,
     });
     discoveryTruncated = walked.truncated;
     if (walked.timedOut || walked.dirsTruncated) {
@@ -1756,10 +1776,6 @@ async function runTextOrRegexWithNode(
       permissionDeniedCount += walked.permissionDeniedCount;
     }
     // Precompute relative paths once in O(N) instead of O(N log N) inside sort.
-    const rootRel = toPosixPath(path.relative(baseCwd, searchRoot));
-    const useFastPrefix = Boolean(
-      rootRel === "" || (!rootRel.startsWith("..") && !path.isAbsolute(rootRel)),
-    );
     targetFiles = walked.files.map((rel) => {
       const abs = path.join(searchRoot, rel);
       const displayRel = useFastPrefix
@@ -2126,12 +2142,21 @@ async function runGlobQuery(
   }
 
   const scanLimit = Math.max(maxResults + 1, 2000);
+  const unignoreGitignoreDir = !pattern.startsWith("!")
+    ? (dirName: string) => globTargetsDir(pattern, dirName)
+    : undefined;
   const walked = await walkFiles(searchRoot, {
     maxFiles: scanLimit,
     includeHidden,
     timeoutMs: walkRemainingMs,
     maxDirs: budget.walkMaxDirs,
     dirCache: budget.dirCache,
+    respectGitignore: true,
+    ignoreCache: budget.ignoreCache,
+    ignoreBoundaryRoot: baseCwd,
+    unignoreGitignoreDir,
+    // A literal path is explicit. Wildcard file discovery still honors ignores.
+    fileFilterOverridesIgnore: !matchBasename && !/[*?\[{}]/.test(pattern),
     fileFilter: (relPosix) => {
       if (!matchesType(relPosix)) return false;
       if (matcher.test(relPosix)) return true;
@@ -2163,6 +2188,10 @@ async function runGlobQuery(
       timeoutMs: fallbackRemainingMs,
       maxDirs: budget.walkMaxDirs,
       dirCache: budget.dirCache,
+      respectGitignore: true,
+      ignoreCache: budget.ignoreCache,
+      ignoreBoundaryRoot: baseCwd,
+      unignoreGitignoreDir,
       fileFilter: (relPosix) => {
         if (!matchesType(relPosix)) return false;
         const base = relPosix.split("/").pop() ?? relPosix;
@@ -2219,19 +2248,57 @@ async function runFuzzyQuery(
   if (!isFileTarget && walkRemainingMs <= 0) {
     return "(no files matched before scan budget reached — narrow 'path')";
   }
+  const indexGen = getWorkspaceFileIndexGeneration();
+  const unignoreGitignoreDir =
+    rawGlob && !globNegated
+      ? (dirName: string) => globTargetsDir(rawGlob, dirName)
+      : undefined;
   const walked = isFileTarget
     ? { files: [searchRoot], truncated: false, timedOut: false, dirsTruncated: false }
     : await walkFiles(searchRoot, {
         maxFiles: 8000,
         includeHidden,
         fileFilter: matchesCandidate,
+        fileFilterOverridesIgnore: Boolean(rawGlob && !globNegated),
         timeoutMs: walkRemainingMs,
         maxDirs: budget.walkMaxDirs,
         dirCache: budget.dirCache,
+        respectGitignore: true,
+        ignoreCache: budget.ignoreCache,
+        ignoreBoundaryRoot: baseCwd,
+        unignoreGitignoreDir,
       });
-  const candidates = walked.files
-    .map((file) => relativeFile(baseCwd, path.resolve(searchRoot, file)))
-    .filter((rel) => !isFileTarget || matchesCandidate(rel));
+  if (
+    !isFileTarget &&
+    !query.fileType &&
+    !query.glob &&
+    !walked.truncated &&
+    !walked.timedOut &&
+    !walked.dirsTruncated
+  ) {
+    const realRootDir = await fs.realpath(searchRoot).catch(() => searchRoot);
+    storeWorkspaceFileIndex(
+      {
+        rootDir: searchRoot,
+        realRootDir,
+        includeHidden,
+        respectGitignore: true,
+        files: walked.files,
+        truncated: false,
+        timedOut: false,
+        dirsTruncated: false,
+        createdAtMs: Date.now(),
+      },
+      indexGen,
+    );
+  }
+  // At the workspace root walkFiles already returned filtered, cwd-relative
+  // POSIX paths. Rebuilding each path twice is costly across concurrent queries.
+  const candidates = !isFileTarget && searchRoot === baseCwd
+    ? walked.files
+    : walked.files
+        .map((file) => relativeFile(baseCwd, path.resolve(searchRoot, file)))
+        .filter((rel) => !isFileTarget || matchesCandidate(rel));
   const { matches, totalMatched } = rankFuzzyPaths(pattern, candidates, maxResults);
   const budgetHit = Boolean(walked.timedOut || walked.dirsTruncated);
   if (matches.length === 0) {
@@ -3223,9 +3290,22 @@ function formatBudgetedContentSection(params: {
   return null;
 }
 
+const VALID_SEARCH_QUERY_TYPES = new Set<string>([
+  "text",
+  "regex",
+  "glob",
+  "fuzzy",
+  "git",
+  "symbol",
+  "related",
+]);
+
+class QuerySchemaError extends Error {}
+
 interface ExecutedQuerySection {
   text: string;
   header: string;
+  schemaError?: boolean;
   customFit?: (charBudget: number, byteBudget: number) => string | null;
   contentResult?: {
     files: FileMatches[];
@@ -3252,7 +3332,7 @@ function wrapCustomFitWithPermNote(
 }
 
 async function executeSingleQuery(
-  query: SearchQuery,
+  rawQuery: SearchQuery,
   index: number,
   baseCwd: string,
   useRg: boolean,
@@ -3260,18 +3340,71 @@ async function executeSingleQuery(
   canonicalRoots?: readonly string[],
   resolvedQueryPath?: string,
 ): Promise<ExecutedQuerySection> {
-  const header = `## Query ${index + 1} [${query.type}] ${query.pattern}${query.path ? ` (in ${query.path})` : ""}`;
+  // Normalize null optional fields emitted by OpenAI strict-schema hosts (e.g. Codex / Pi)
+  const rawRecord = rawQuery as unknown as Record<string, unknown>;
+  const query: SearchQuery = {
+    ...rawQuery,
+    ...(rawRecord.path === null ? { path: undefined } : {}),
+    ...(rawRecord.cwd === null ? { cwd: undefined } : {}),
+    ...(rawRecord.glob === null ? { glob: undefined } : {}),
+    ...(rawRecord.fileType === null ? { fileType: undefined } : {}),
+    ...(rawRecord.multiline === null ? { multiline: undefined } : {}),
+    ...(rawRecord.enclosing === null ? { enclosing: undefined } : {}),
+    ...(rawRecord.caseSensitive === null ? { caseSensitive: undefined } : {}),
+    ...(rawRecord.outputMode === null || rawRecord.outputMode === ""
+      ? { outputMode: undefined }
+      : {}),
+    ...(rawRecord.sortBy === null || rawRecord.sortBy === "" ? { sortBy: undefined } : {}),
+    ...(rawRecord.contextLines === null ? { contextLines: undefined } : {}),
+    ...(rawRecord.maxResults === null ? { maxResults: undefined } : {}),
+  };
+  const pathStr = typeof query.path === "string" && query.path.trim() ? query.path.trim() : "";
+  const cwdStr = typeof query.cwd === "string" && query.cwd.trim() ? query.cwd.trim() : "";
+  const effectivePath = pathStr || cwdStr || undefined;
+  const header = `## Query ${index + 1} [${query.type}] ${query.pattern}${effectivePath ? ` (in ${effectivePath})` : ""}`;
   try {
     if (!query.pattern || typeof query.pattern !== "string") {
-      throw new Error(
+      throw new QuerySchemaError(
         withValidationExample(
           "Query 'pattern' must be a non-empty string",
           TOOL_VALIDATION_EXAMPLES.batch_search,
         ),
       );
     }
+    if (query.path !== undefined && typeof query.path !== "string") {
+      throw new QuerySchemaError(
+        withValidationExample(
+          "Query 'path' must be a string path",
+          TOOL_VALIDATION_EXAMPLES.batch_search,
+        ),
+      );
+    }
+    if (query.cwd !== undefined && typeof query.cwd !== "string") {
+      throw new QuerySchemaError(
+        withValidationExample(
+          "Query 'cwd' must be a string path",
+          TOOL_VALIDATION_EXAMPLES.batch_search,
+        ),
+      );
+    }
+    if (query.glob !== undefined && typeof query.glob !== "string") {
+      throw new QuerySchemaError(
+        withValidationExample(
+          "Query 'glob' must be a string",
+          TOOL_VALIDATION_EXAMPLES.batch_search,
+        ),
+      );
+    }
+    if (query.fileType !== undefined && typeof query.fileType !== "string") {
+      throw new QuerySchemaError(
+        withValidationExample(
+          "fileType must be a string",
+          TOOL_VALIDATION_EXAMPLES.batch_search,
+        ),
+      );
+    }
     if (query.multiline !== undefined && typeof query.multiline !== "boolean") {
-      throw new Error(
+      throw new QuerySchemaError(
         withValidationExample(
           "multiline must be a boolean",
           TOOL_VALIDATION_EXAMPLES.batch_search,
@@ -3279,15 +3412,23 @@ async function executeSingleQuery(
       );
     }
     if (query.enclosing !== undefined && typeof query.enclosing !== "boolean") {
-      throw new Error(
+      throw new QuerySchemaError(
         withValidationExample(
           "enclosing must be a boolean",
           TOOL_VALIDATION_EXAMPLES.batch_search,
         ),
       );
     }
+    if (query.caseSensitive !== undefined && typeof query.caseSensitive !== "boolean") {
+      throw new QuerySchemaError(
+        withValidationExample(
+          "caseSensitive must be a boolean",
+          TOOL_VALIDATION_EXAMPLES.batch_search,
+        ),
+      );
+    }
     if (query.outputMode !== undefined && !["content", "files_with_matches", "count"].includes(query.outputMode)) {
-      throw new Error(
+      throw new QuerySchemaError(
         withValidationExample(
           "Invalid outputMode",
           TOOL_VALIDATION_EXAMPLES.batch_search,
@@ -3295,19 +3436,38 @@ async function executeSingleQuery(
       );
     }
     if (query.sortBy !== undefined && !["path", "mtime"].includes(query.sortBy)) {
-      throw new Error(
+      throw new QuerySchemaError(
         withValidationExample(
           "Invalid sortBy",
           TOOL_VALIDATION_EXAMPLES.batch_search,
         ),
       );
     }
-    const searchRoot = resolvedQueryPath ?? (query.path ? resolvePath(query.path, baseCwd) : baseCwd);
+    if (typeof query.type !== "string" || !VALID_SEARCH_QUERY_TYPES.has(query.type)) {
+      throw new QuerySchemaError(
+        withValidationExample(
+          `Unsupported query type: ${String(query.type)}`,
+          TOOL_VALIDATION_EXAMPLES.batch_search,
+        ),
+      );
+    }
+    if (query.type === "symbol" && !query.pattern.trim()) {
+      throw new QuerySchemaError(
+        withValidationExample(
+          "Symbol 'pattern' must be a non-empty identifier",
+          TOOL_VALIDATION_EXAMPLES.batch_search,
+        ),
+      );
+    }
+    const searchRoot = resolvedQueryPath ?? (effectivePath ? resolvePath(effectivePath, baseCwd) : baseCwd);
     let targetStat;
     try {
       targetStat = await fs.stat(searchRoot);
-    } catch {
-      throw new Error(`Path does not exist: ${query.path || baseCwd}`);
+    } catch (err) {
+      const hint = isEnoentError(err)
+        ? await formatDidYouMeanSuffix(searchRoot, baseCwd, { allowDirs: true })
+        : "";
+      throw new Error(`Path does not exist: ${effectivePath || baseCwd}${hint}`);
     }
 
     if (query.type === "git") {
@@ -3462,6 +3622,7 @@ async function executeSingleQuery(
             : {}),
           scanTruncated: res.truncated,
           budgetExceeded: res.budgetExceeded,
+          useOutlineCache: true,
         });
         return {
           header,
@@ -3510,14 +3671,18 @@ async function executeSingleQuery(
       };
     }
 
-    throw new Error(
+    throw new QuerySchemaError(
       withValidationExample(
         `Unsupported query type: ${String(query.type)}`,
         TOOL_VALIDATION_EXAMPLES.batch_search,
       ),
     );
   } catch (err) {
-    return { header, text: `${header}\nERROR: ${err instanceof Error ? err.message : String(err)}` };
+    return {
+      header,
+      text: `${header}\nERROR: ${err instanceof Error ? err.message : String(err)}`,
+      ...(err instanceof QuerySchemaError ? { schemaError: true } : {}),
+    };
   }
 }
 
@@ -3616,10 +3781,15 @@ export async function runBatchSearch(
   const baseCwd = resolvePath(input.cwd || process.cwd());
   const boundaryTargets = [
     { path: baseCwd, label: "cwd" },
-    ...queries.map((q, i) => ({
-      path: q && typeof q.path === "string" && q.path.trim() ? resolvePath(q.path, baseCwd) : baseCwd,
-      label: q && typeof q.path === "string" && q.path.trim() ? `queries[${i}].path` : "cwd",
-    })),
+    ...queries.map((q, i) => {
+      const pathStr = q && typeof q.path === "string" && q.path.trim() ? q.path.trim() : "";
+      const cwdStr = q && typeof q.cwd === "string" && q.cwd.trim() ? q.cwd.trim() : "";
+      const effectivePath = pathStr || cwdStr || "";
+      return {
+        path: effectivePath ? resolvePath(effectivePath, baseCwd) : baseCwd,
+        label: pathStr ? `queries[${i}].path` : cwdStr ? `queries[${i}].cwd` : "cwd",
+      };
+    }),
   ];
   const boundary = await enforceBoundary(options.allowedRoots, boundaryTargets);
   if (!boundary.ok) {
@@ -3694,6 +3864,9 @@ export async function runBatchSearch(
     walkMaxDirs,
     ...(walkQueryCount >= 2 || hasGlobFallbackCandidate
       ? { dirCache: new Map<string, Promise<WalkDirEntry[] | null>>() }
+      : {}),
+    ...(walkQueryCount >= 1
+      ? { ignoreCache: new Map<string, Promise<GitignoreRule[]>>() }
       : {}),
   };
 
@@ -3841,6 +4014,9 @@ export async function runBatchSearch(
     return renderFittedSections(targetMaxChars, targetMaxBytes);
   };
 
+  const allSchemaErrors =
+    executed.length > 0 && executed.every((ex) => ex.schemaError === true);
+
   const initialFitted = renderFittedSections(maxChars, maxBytes);
   const wasTruncated = overBaseChars || overBaseBytes || initialFitted !== joined;
 
@@ -3867,7 +4043,7 @@ export async function runBatchSearch(
           withFooter.length <= maxChars &&
           Buffer.byteLength(withFooter, "utf8") <= maxBytes
         ) {
-          return { text: withFooter, isError: false };
+          return { text: withFooter, isError: allSchemaErrors };
         }
       }
     }
@@ -3875,7 +4051,7 @@ export async function runBatchSearch(
 
   return {
     text: renderWithOptionalTip(maxChars, maxBytes, wasTruncated),
-    isError: false,
+    isError: allSchemaErrors,
   };
 }
 

@@ -1,3 +1,4 @@
+import { promises as fs, type Stats } from "node:fs";
 import path from "node:path";
 import {
   formatCorruptedArrayError,
@@ -21,6 +22,8 @@ import {
   computeWaterFillBudgets,
   fitSectionsToByteBudget,
 } from "../utils/output-filter.js";
+import { formatDidYouMeanSuffix, isEnoentError } from "../utils/path-suggest.js";
+import { getCachedOutline, isStableOutlineRead, setCachedOutline } from "../utils/workspace-cache.js";
 import {
   enforceBoundary,
   type BoundaryRuntimeOptions,
@@ -331,15 +334,31 @@ function packOutlineToBudget(
   };
 }
 
+interface ReadSlicesResult {
+  text: string;
+  isError: boolean;
+  /** CLI status before packing. MCP still returns partial results as text. */
+  allSectionsFailed?: boolean;
+}
+
 export async function runReadSlices(
   input: ReadSlicesInput,
   options: ReadSlicesRuntimeOptions = {},
   outlineMode: "outline" | "skeleton" = "outline",
-): Promise<{ text: string; isError: boolean }> {
+): Promise<ReadSlicesResult> {
+  // OpenAI strict-schema hosts (Codex / Pi) emit `null` for unused optional selectors.
+  // Ignore `null` sibling selectors when at least one non-null selector is provided, while
+  // keeping Antigravity's corrupted_literal guard intact if every provided selector is `null`.
+  const hasNonNullSelector =
+    (input?.outlines !== undefined && (input.outlines as unknown) !== null) ||
+    (input?.slices !== undefined && (input.slices as unknown) !== null) ||
+    (input?.lineRanges !== undefined && (input.lineRanges as unknown) !== null) ||
+    (input?.symbols !== undefined && (input.symbols as unknown) !== null);
+
   const corruptedItems: CorruptedItem[] = [];
   let outlines: string[] = [];
   let sliceFormatError: string | null = null;
-  if (input?.outlines !== undefined) {
+  if (input?.outlines !== undefined && (!hasNonNullSelector || (input.outlines as unknown) !== null)) {
     const parsedOutlines = parseMaybeStringOrJsonArray(input.outlines);
     if (!parsedOutlines.ok) {
       if (
@@ -416,7 +435,7 @@ export async function runReadSlices(
     return { path: filePath, ranges };
   };
 
-  if (input?.slices !== undefined) {
+  if (input?.slices !== undefined && (!hasNonNullSelector || (input.slices as unknown) !== null)) {
     const parsedSlices = parseMaybeJsonArray(input.slices);
     if (!parsedSlices.ok) {
       if (
@@ -494,7 +513,7 @@ export async function runReadSlices(
     }
   }
 
-  if (input?.lineRanges !== undefined) {
+  if (input?.lineRanges !== undefined && (!hasNonNullSelector || (input.lineRanges as unknown) !== null)) {
     const parsedSpecs = parseMaybeStringOrJsonArray(input.lineRanges);
     if (!parsedSpecs.ok) {
       if (
@@ -573,7 +592,7 @@ export async function runReadSlices(
     return { path: filePath, names };
   };
 
-  if (input?.symbols !== undefined) {
+  if (input?.symbols !== undefined && (!hasNonNullSelector || (input.symbols as unknown) !== null)) {
     const parsedSymbols = parseMaybeStringOrJsonArray(input.symbols);
     if (!parsedSymbols.ok) {
       if (
@@ -779,11 +798,11 @@ export async function runReadSlices(
 
   const fileCache = new Map<
     string,
-    { lines: string[]; size: number; encoding: TextFileEncoding }
+    { lines: string[]; size: number; rawBytes: number; encoding: TextFileEncoding; stat?: Stats }
   >();
   async function loadLines(
     absPath: string,
-  ): Promise<{ lines: string[]; size: number; encoding: TextFileEncoding }> {
+  ): Promise<{ lines: string[]; size: number; rawBytes: number; encoding: TextFileEncoding; stat?: Stats }> {
     const cached = fileCache.get(absPath);
     if (cached) return cached;
     const data = await readTextFile(absPath, undefined, {
@@ -791,17 +810,29 @@ export async function runReadSlices(
       allowLegacyEncoding: true,
     });
     const lines = data.content.replace(/\r\n/g, "\n").split("\n");
-    const entry = { lines, size: data.size, encoding: data.encoding };
+    const entry = {
+      lines,
+      size: data.size,
+      rawBytes: data.rawBuffer.byteLength,
+      encoding: data.encoding,
+      stat: data.stat,
+    };
     fileCache.set(absPath, entry);
     return entry;
   }
+  let remainingSuggestHints = 5;
+  const maybeDidYouMean = async (err: unknown, absPath: string): Promise<string> => {
+    if (!isEnoentError(err) || remainingSuggestHints <= 0) return "";
+    remainingSuggestHints--;
+    return formatDidYouMeanSuffix(absPath, baseCwd);
+  };
   const formatEncodingTag = (encoding: TextFileEncoding): string =>
     encoding === "gb18030" ? " [encoding: gb18030 (read-only)]" : "";
 
   type RenderedSection =
     | { kind: "outline"; header: string; symbols: SymbolEntry[]; fullText: string }
     | { kind: "skeleton"; header: string; blocks: SkeletonBlock[]; fullText: string }
-    | { kind: "static"; fullText: string };
+    | { kind: "static" | "error"; fullText: string };
 
   const sectionEntries: RenderedSection[] = [];
 
@@ -813,8 +844,37 @@ export async function runReadSlices(
         const relPath =
           toPosixPath(path.relative(baseCwd, absPath)) || path.basename(absPath);
         try {
-          const { lines, encoding } = await loadLines(absPath);
-          const symbols = extractSymbolsFromLines(absPath, lines);
+          let checkedOutlineCache = false;
+          if (outlineMode === "outline" && !fileCache.has(absPath)) {
+            checkedOutlineCache = true;
+            const stat = await fs.stat(absPath);
+            if (!stat.isFile()) {
+              throw new Error(`Not a regular file: ${absPath}`);
+            }
+            const cachedOutline = getCachedOutline(absPath, stat);
+            if (cachedOutline) {
+              return formatStandardOutlineSection(
+                relPath,
+                cachedOutline.lineCount,
+                cachedOutline.symbols,
+                formatEncodingTag(cachedOutline.encoding),
+              );
+            }
+          }
+          const { lines, encoding, stat, rawBytes } = await loadLines(absPath);
+          const statConsistent = stat && await isStableOutlineRead(absPath, stat, rawBytes);
+          const cachedSymbols =
+            !checkedOutlineCache && statConsistent && stat
+              ? getCachedOutline(absPath, stat)?.symbols
+              : undefined;
+          const symbols = cachedSymbols ?? extractSymbolsFromLines(absPath, lines);
+          if (!cachedSymbols && statConsistent && stat) {
+            setCachedOutline(absPath, stat, {
+              lineCount: lines.length,
+              encoding,
+              symbols,
+            });
+          }
           const encodingTag = formatEncodingTag(encoding);
           if (outlineMode === "skeleton") {
             return buildSkeletonSection(relPath, absPath, lines, symbols, encodingTag);
@@ -822,9 +882,10 @@ export async function runReadSlices(
           return formatStandardOutlineSection(relPath, lines, symbols, encodingTag);
         } catch (err) {
           const heading = outlineMode === "skeleton" ? "Skeleton" : "Outline";
+          const hint = await maybeDidYouMean(err, absPath);
           return {
-            kind: "static",
-            fullText: `## ${heading}: ${relPath}\nERROR: ${err instanceof Error ? err.message : String(err)}`,
+            kind: "error",
+            fullText: `## ${heading}: ${relPath}\nERROR: ${err instanceof Error ? err.message : String(err)}${hint}`,
           };
         }
       }),
@@ -838,7 +899,7 @@ export async function runReadSlices(
       slices.map(async (req): Promise<RenderedSection> => {
         if (!req || typeof req.path !== "string" || !req.path.trim()) {
           return {
-            kind: "static",
+            kind: "error",
             fullText: "## Slice: (invalid)\nERROR: 'path' must be a non-empty string",
           };
         }
@@ -848,7 +909,7 @@ export async function runReadSlices(
 
         if (!Array.isArray(req.ranges) || req.ranges.length === 0) {
           return {
-            kind: "static",
+            kind: "error",
             fullText: `## Slice: ${relPath}\nERROR: 'ranges' must be a non-empty array of [startLine, endLine] pairs`,
           };
         }
@@ -857,6 +918,7 @@ export async function runReadSlices(
           const { lines, encoding } = await loadLines(absPath);
           const totalLines = lines.length;
           const blocks: string[] = [];
+          let hasValidRange = false;
 
           for (const range of req.ranges) {
             if (!Array.isArray(range) || range.length < 2) {
@@ -872,6 +934,7 @@ export async function runReadSlices(
             const start = Math.max(1, rawStart);
             const end = Math.min(totalLines, rawEnd);
             if (start > totalLines) {
+              hasValidRange = true;
               blocks.push(
                 `--- L${rawStart}-L${rawEnd} (out of bounds; file has ${totalLines} lines) ---`,
               );
@@ -884,6 +947,7 @@ export async function runReadSlices(
               continue;
             }
 
+            hasValidRange = true;
             const width = String(end).length;
             const snippet: string[] = [`--- L${start}-L${end} (of ${totalLines}) ---`];
             for (let ln = start; ln <= end; ln++) {
@@ -894,13 +958,14 @@ export async function runReadSlices(
           }
 
           return {
-            kind: "static",
+            kind: hasValidRange ? "static" : "error",
             fullText: `## Slice: ${relPath} (${totalLines} lines)${formatEncodingTag(encoding)}\n${blocks.join("\n")}`,
           };
         } catch (err) {
+          const hint = await maybeDidYouMean(err, absPath);
           return {
-            kind: "static",
-            fullText: `## Slice: ${relPath}\nERROR: ${err instanceof Error ? err.message : String(err)}`,
+            kind: "error",
+            fullText: `## Slice: ${relPath}\nERROR: ${err instanceof Error ? err.message : String(err)}${hint}`,
           };
         }
       }),
@@ -957,9 +1022,19 @@ export async function runReadSlices(
         const relPath =
           toPosixPath(path.relative(baseCwd, absPath)) || path.basename(absPath);
         try {
-          const { lines, encoding } = await loadLines(absPath);
+          const { lines, encoding, stat, rawBytes } = await loadLines(absPath);
           const totalLines = lines.length;
-          const allSymbols = extractSymbolsFromLines(absPath, lines);
+          const statConsistent = stat && await isStableOutlineRead(absPath, stat, rawBytes);
+          const cachedSymbols =
+            statConsistent && stat ? getCachedOutline(absPath, stat)?.symbols : undefined;
+          const allSymbols = cachedSymbols ?? extractSymbolsFromLines(absPath, lines);
+          if (!cachedSymbols && statConsistent && stat) {
+            setCachedOutline(absPath, stat, {
+              lineCount: totalLines,
+              encoding,
+              symbols: allSymbols,
+            });
+          }
 
           const qualified: Array<{
             sym: SymbolEntry;
@@ -1018,6 +1093,7 @@ export async function runReadSlices(
           }
 
           const blocks: string[] = [];
+          let hasSymbolHit = false;
           for (const rawQuery of req.names) {
             const q = rawQuery.trim();
             const qNorm = normalizeQualifiedSep(q);
@@ -1059,6 +1135,7 @@ export async function runReadSlices(
               );
               continue;
             }
+            hasSymbolHit = true;
             const shownHits = hits.slice(0, 3);
             for (const hit of shownHits) {
               const start = Math.max(1, hit.sym.startLine);
@@ -1082,13 +1159,14 @@ export async function runReadSlices(
           }
 
           return {
-            kind: "static",
+            kind: hasSymbolHit ? "static" : "error",
             fullText: `## Symbols: ${relPath} (${totalLines} lines)${formatEncodingTag(encoding)}\n${blocks.join("\n")}`,
           };
         } catch (err) {
+          const hint = await maybeDidYouMean(err, absPath);
           return {
-            kind: "static",
-            fullText: `## Symbols: ${relPath}\nERROR: ${err instanceof Error ? err.message : String(err)}`,
+            kind: "error",
+            fullText: `## Symbols: ${relPath}\nERROR: ${err instanceof Error ? err.message : String(err)}${hint}`,
           };
         }
       }),
@@ -1096,6 +1174,7 @@ export async function runReadSlices(
     sectionEntries.push(...symbolResults);
   }
 
+  const allSectionsFailed = sectionEntries.every((entry) => entry.kind === "error");
   const separator = "\n\n";
   const sepChars = separator.length * Math.max(0, sectionEntries.length - 1);
   const sepBytes =
@@ -1113,6 +1192,7 @@ export async function runReadSlices(
     return {
       text: sectionEntries.map((s) => s.fullText).join(separator),
       isError: false,
+      allSectionsFailed,
     };
   }
 
@@ -1215,16 +1295,16 @@ export async function runReadSlices(
     body.length + actualFooter.length <= maxChars &&
     Buffer.byteLength(body, "utf8") + Buffer.byteLength(actualFooter, "utf8") <= maxBytes
   ) {
-    return { text: `${body}${actualFooter}`, isError: false };
+    return { text: `${body}${actualFooter}`, isError: false, allSectionsFailed };
   }
 
-  return { text: body, isError: false };
+  return { text: body, isError: false, allSectionsFailed };
 }
 
 export async function runQuickOutline(
   input: QuickOutlineInput,
   options: ReadSlicesRuntimeOptions = {},
-): Promise<{ text: string; isError: boolean }> {
+): Promise<ReadSlicesResult> {
   const rawInput = input as Record<string, unknown> | undefined;
   const rawPaths =
     rawInput?.paths !== undefined
@@ -1318,7 +1398,7 @@ export async function runQuickOutline(
 
   const rawMode = rawInput?.mode;
   let mode: "outline" | "skeleton" = "outline";
-  if (rawMode !== undefined) {
+  if (rawMode !== undefined && rawMode !== null && rawMode !== "") {
     if (rawMode !== "outline" && rawMode !== "skeleton") {
       return {
         text: withValidationExample(

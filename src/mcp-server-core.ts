@@ -11,6 +11,7 @@ import {
 import {
   readSavedEditsFormatSync,
   resolveHostCompat,
+  shouldAlwaysLoadTools,
   type EditsFormatMode,
   type ResolvedHostCompat,
 } from "./utils/host-compat.js";
@@ -34,7 +35,7 @@ import {
 import { runChecks, type RunChecksInput } from "./tools/run-checks.js";
 import { detectPluginInstallDir } from "./utils/session-workspace.js";
 
-const SERVER_VERSION = "0.3.5";
+const SERVER_VERSION = "0.4.0";
 const DEFAULT_PLUGIN_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "..",
@@ -472,8 +473,8 @@ function buildApplyEditsToolDefinition(
 
   const verifyClause = disableVerify
     ? ""
-    : ` verify cmd in cwd after writes (60s/4000 chars, ${MCP_CALL_BUDGET_SEC}s max, CI=1).`;
-  const baseDesc = `Atomic multi-file edits. One edits entry per file; copy exact current target text. Omit line bounds for a unique target; 1-based bounds. bestEffort writes valid files per file. dryRun validates only.${verifyClause} diff shows +-2 lines. 8800B UTF-8 max. Absolute cwd if no roots/list (Desktop 2.0 Hub).`;
+    : ` verify runs in cwd after writes (60s/4000 chars, ${MCP_CALL_BUDGET_SEC}s max, CI=1).`;
+  const baseDesc = `Atomic edits. One edits entry per file. Copy exact target text. Omit line bounds for a unique target (1-based). bestEffort writes valid files. dryRun validates only.${verifyClause} diff shows +-2 lines. 8800B UTF-8 max. Absolute cwd if no roots/list.`;
 
   const properties: Record<string, unknown> = {
     cwd: { type: "string" },
@@ -720,10 +721,15 @@ export function createAgyFastServer(
     return finalize({ ...args, cwd: rawCwd } as unknown as T);
   };
 
+  let alwaysLoadTools = shouldAlwaysLoadTools(undefined, env);
+
   const server = new McpStdioServer({
     name: "agy-fast",
     version: SERVER_VERSION,
+    toolDefinitionMeta: () =>
+      alwaysLoadTools ? { "anthropic/alwaysLoad": true } : undefined,
     onInitialize: ({ clientInfo }) => {
+      alwaysLoadTools = shouldAlwaysLoadTools(clientInfo?.name, env);
       hostCompat = resolveHostCompat({
         clientInfo,
         env,
@@ -771,7 +777,7 @@ export function createAgyFastServer(
     applySchemaCompat({
       name: "batch_search",
       description:
-        "Parallel search: text, regex, symbol (def-first), related (imports/tests/co-change), fuzzy, glob (*/{a,b}, no |), read-only git. enclosing=true expands fn/class. Absolute cwd if no roots/list. path rel/abs; glob/fileType; skips lockfiles, *.min.*, *.map; multiline spans lines. Defaults: outputMode=content, caseSensitive=true, contextLines=0, maxResults=40, maxChars=8500 (8800B max); glob sortBy=path.",
+        "Parallel text|regex|symbol|related|fuzzy|glob(*/{a,b}, no |)|git(read-only). outputMode (not type): content|files_with_matches|count. Query path (alias cwd). Abs cwd if no roots/list. symbol=def-first, related=imports/tests, enclosing=fn/class. Skips lockfiles, *.min.*, *.map. Defaults: content, contextLines=0(<=20), maxResults=40, maxChars=8500 (8800B).",
       inputSchema: {
         type: "object",
         properties: {
@@ -789,6 +795,7 @@ export function createAgyFastServer(
                 },
                 pattern: { type: "string" },
                 path: { type: "string" },
+                cwd: { type: "string" },
                 glob: { type: "string" },
                 multiline: { type: "boolean" },
                 outputMode: {
@@ -798,7 +805,7 @@ export function createAgyFastServer(
                 fileType: { type: "string" },
                 sortBy: { type: "string", enum: ["path", "mtime"] },
                 caseSensitive: { type: "boolean" },
-                contextLines: { type: "integer", minimum: 0, maximum: 20 },
+                contextLines: { type: "integer", minimum: 0 },
                 maxResults: { type: "integer", minimum: 1, maximum: 200 },
                 enclosing: { type: "boolean" },
               },
@@ -925,7 +932,7 @@ export function createAgyFastServer(
     applySchemaCompat({
       name: "run_checks",
       description:
-        `Batch >=2 independent non-interactive shell commands concurrently (for 1 command or stdout inspection, use run_command). Defaults CI=1 when unset (override with empty CI=). outputMode defaults to 'compact' (1-line pass summary + failures); use 'full' ONLY to inspect passing (exit-0) warnings. concurrency default 4; failFast aborts remaining cmds on first failure. Per-cmd timeoutSec default 60; shared ${MCP_CALL_BUDGET_SEC}s budget (agy drops results at 180s; unstarted cmds marked not run). Absolute cwd if no roots/list (Desktop 2.0 Hub); command.cwd overrides; name is label. maxChars default 8000; 8800 UTF-8 bytes total.`,
+        `Batch >=2 independent tests, builds, lints, or pass/fail checks concurrently (for 1 command or stdout inspection, use run_command; use parallel run_command for full-stdout CLI queries). Defaults CI=1 (override with empty CI=). outputMode='compact' default (1-line pass summary + failures); use 'full' ONLY to inspect passing (exit-0) warnings. concurrency=4; failFast aborts remaining cmds on first fail. timeoutSec=60; shared ${MCP_CALL_BUDGET_SEC}s budget (agy drops at 180s; unstarted marked not run). Abs cwd if no roots/list; command.cwd overrides; name is label. maxChars 8000; 8800B.`,
       inputSchema: {
         type: "object",
         properties: {
