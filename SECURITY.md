@@ -6,8 +6,8 @@ Security fixes are applied to the latest release and the `main` branch:
 
 | Version | Supported |
 | :--- | :---: |
-| `main` / latest `0.3.x` | :white_check_mark: |
-| `< 0.3.0` | :x: |
+| `main` / latest `0.4.x` | :white_check_mark: |
+| `< 0.4.0` | :x: |
 
 ## Security Model
 
@@ -54,7 +54,8 @@ Any developer can independently verify `agy-fast` locally without trusting pre-b
    - **Strict checksum enforcement on updates**: `AGY_FAST_REQUIRE_CHECKSUMS=1`
    - **Strict workspace boundary**: `--workspace-boundary strict --allowed-roots /path/to/workspace`
    - **No inline shell verification**: `--disable-verify` (or `AGY_FAST_DISABLE_VERIFY=1`)
-   - **Read-only MCP**: `--tools batch_search,quick_outline,read_slices` (or `AGY_FAST_TOOLS`)
+   - **Read-only MCP**: `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --profile readonly` or `config --tools batch_search,quick_outline,read_slices` (persisted across updates; or `AGY_FAST_TOOLS`)
+   - **Pinned install**: clone a specific tag or commit (`git checkout <tag-or-sha> && ./install.sh`) instead of tracking `main`.
 
 ## Reporting a Vulnerability
 
